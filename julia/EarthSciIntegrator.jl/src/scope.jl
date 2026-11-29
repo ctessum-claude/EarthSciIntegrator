@@ -30,29 +30,42 @@
 # ---------------------------------------------------------------------------
 # Lane programs (spec/partitioning.md §3)
 
-"""The lane programs built so far, by derived document (its path and bytes' hash) and lane capacity."""
+"""The lane programs built so far, by derived document (its path and bytes' hash) and chunk."""
 const _LANE_PROGRAMS = Dict{Tuple{String, String, Int}, Any}()
 const _LANE_LOCK = ReentrantLock()
 
 """
-    lane_program(d::PlanDocument, sets, capacity) -> LaneProgram
+    lane_program(d::PlanDocument, sets, chunk) -> LaneProgram
 
-EarthSciAST's lane program (`lanes(prog, :cells, sets; chunk = capacity)`) of
-the derived document `d`'s program, the one its build made (the document is
-loaded once, spec/operator-interface.md §8.1), compiled natively. Built once
-per document and capacity, and shared by every thread and every run that uses
-that document (it is reentrant across workspaces).
+EarthSciAST's lane program (`lanes(prog, :cells, sets; chunk)`) of the derived
+document `d`'s program, the one its build made (the document is loaded once,
+spec/operator-interface.md §8.1), compiled natively. Built once per document
+and chunk, and shared by every thread and every run that uses that document
+(it is reentrant across workspaces).
 """
-function lane_program(d::PlanDocument, sets::Vector{String}, capacity::Int)
-    key = (d.path, bytes2hex(sha256(read(d.path))), capacity)
+function lane_program(d::PlanDocument, sets::Vector{String}, chunk::Int)
+    key = (d.path, bytes2hex(sha256(read(d.path))), chunk)
     return lock(_LANE_LOCK) do
-        get!(() -> EarthSciAST.lanes(d.prog, :cells, sets; chunk = capacity), _LANE_PROGRAMS, key)
+        get!(() -> EarthSciAST.lanes(d.prog, :cells, sets; chunk), _LANE_PROGRAMS, key)
     end
 end
 
-"""A workspace of a [`LaneDoc`](@ref): EarthSciAST's, and the lane buffers of one call."""
-struct LaneWork{W}
+"""
+The chunk of a lane pool's narrow program. A lane-program call evaluates its
+lanes in whole chunks of the program's `C` lanes (the rest padding), so a
+call of `nb` lanes costs about `ceil(nb / C)` chunks: with `C` the capacity,
+a call of a few lanes (a pool's evaluations split by document, and the lanes
+left at the end of an invocation) cost as much as a full one. A pool whose
+capacity exceeds this chunk keeps two programs of each document, one of this
+chunk and one of the capacity ([`lane_call!`](@ref) picks the cheaper); a
+lane's value is the same in either (rule 4), bit for bit.
+"""
+const LANE_CHUNK = 8
+
+"""A workspace of a [`LaneDoc`](@ref): EarthSciAST's, of its narrow and wide programs, and the lane buffers of one call."""
+struct LaneWork{W, V}
     ws::W
+    wsw::V
     u::Vector{Float64}
     aux::Vector{Float64}
     du::Vector{Float64}
@@ -64,15 +77,17 @@ end
     LaneDoc
 
 One derived document of a planned operator over the cells of one leaf: its
-lane program `lp` of capacity `L`, the model parameter each of the program's
-parameters takes (`pidx`), and where each lane block of `u` takes its value
+lane programs, `lp` of chunk `min(L, LANE_CHUNK)` and, when the capacity `L`
+is larger, `wide` of chunk `L` (else `nothing`), the model parameter each of
+the programs' parameters takes (`pidx`), and where each lane block of `u` takes its value
 at a cell (`fill`, `(block offset, species, start)`: the unit's state of leaf
 species `species` when it is positive, else the model state at canonical DOF
 `start + cell - 1`, a constant of the leaf). A block with no entry (a band
 field) is zero, as in the whole-domain evaluation. Workspaces are pooled.
 """
-struct LaneDoc{P}
+struct LaneDoc{P, Q}
     lp::P
+    wide::Q
     L::Int
     pidx::Vector{Int}
     fill::Vector{NTuple{3, Int}}
@@ -90,8 +105,16 @@ struct LaneDoc{P}
     lock::ReentrantLock
 end
 
-function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what)
+function LaneDoc(lp, wide, L::Int, pnames::Vector{String}, species::Vector{String}, layout::DofLayout, ncells::Int, what)
     lay = EarthSciAST.lane_layout(lp)
+    if wide !== nothing
+        lw = EarthSciAST.lane_layout(wide)
+        (
+            lw.n_u == lay.n_u && lw.n_aux == lay.n_aux && [(b.name, b.offset) for b in lw.u] == [(b.name, b.offset) for b in lay.u] &&
+            [x.name for x in EarthSciAST.parameters(wide)] == [x.name for x in EarthSciAST.parameters(lp)] &&
+            EarthSciAST.forcing_slots(wide) == EarthSciAST.forcing_slots(lp)
+        ) || throw(ConfigError("$what: its lane programs of chunks $(min(L, LANE_CHUNK)) and $L differ in layout"))
+    end
     isempty(lay.aux) || throw(ConfigError("$what: its lane program has auxiliary blocks $(join((b.name for b in lay.aux), ", ")), which a leaf's lane pool does not fill"))
     pindex = Dict(n => i for (i, n) in enumerate(pnames))
     pidx = Int[
@@ -115,7 +138,7 @@ function LaneDoc(lp, L::Int, pnames::Vector{String}, species::Vector{String}, la
     end
     empty = isempty(EarthSciAST.forcing_slots(lp)) ? EarthSciAST.forcing_set(lp, Any[]) : nothing
     return LaneDoc(
-        lp, L, pidx, fill, lay.n_u, lay.n_aux, offsets, Any[], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(), ReentrantLock()
+        lp, wide, L, pidx, fill, lay.n_u, lay.n_aux, offsets, Any[], empty, Dict{NTuple{2, Int}, EarthSciAST.ForcingSet}(), ReentrantLock()
     )
 end
 
@@ -123,11 +146,27 @@ function _acquire(d::LaneDoc)
     w = lock(() -> isempty(d.pool) ? nothing : pop!(d.pool), d.lock)
     w === nothing || return w
     return LaneWork(
-        EarthSciAST.rhs_workspace(d.lp), zeros(d.nu * d.L), zeros(d.na * d.L), zeros(d.nu * d.L),
+        EarthSciAST.rhs_workspace(d.lp), d.wide === nothing ? nothing : EarthSciAST.rhs_workspace(d.wide),
+        zeros(d.nu * d.L), zeros(d.na * d.L), zeros(d.nu * d.L),
         zeros(length(d.pidx)), ones(Int32, length(EarthSciAST.lane_layout(d.lp).sets), d.L)
     )
 end
 _release(d::LaneDoc, w) = lock(() -> push!(d.pool, w), d.lock)
+
+"""
+`rhs!` of `d`'s lane program on the workspace `w`'s buffers for `nb` lanes at
+`t` (one time, or one per lane): through the wide program when at least
+three quarters of the lanes are active, else through the narrow
+(`LANE_CHUNK`), whose cost grows with the active lanes in steps of its chunk.
+"""
+function lane_call!(d::LaneDoc, w::LaneWork, P, t, fs, nb)
+    if d.wide !== nothing && 4 * nb >= 3 * d.L
+        EarthSciAST.rhs!(w.du, d.wide, w.wsw, w.u, w.aux, P, t, fs, w.cells, nb)
+    else
+        EarthSciAST.rhs!(w.du, d.lp, w.ws, w.u, w.aux, P, t, fs, w.cells, nb)
+    end
+    return w.du
+end
 
 """
 The lane program's forcing set for a call at `t` (spec/operator-interface.md
@@ -185,7 +224,7 @@ function lane_eval(g, d::LaneDoc, F, cells, at, nb, m, x, bg, p, t, coords)
             w.P[j] = p[d.pidx[j]]
         end
         fs = lane_forcing(d, F, t)
-        EarthSciAST.rhs!(w.du, d.lp, w.ws, U, w.aux, w.P, Float64(t), fs, w.cells, nb)
+        lane_call!(d, w, w.P, Float64(t), fs, nb)
         return g(w.du, L)
     finally
         _release(d, w)
@@ -232,7 +271,10 @@ function lane_ops(op::PlannedOperator, species::Vector{String}, capacity::Int, p
     sets = String[String(s) for s in sets]
     what(kind) = "operator '$(op.name)': derived/$(op.name).$kind.esm"
     build(d, kind) = try
-        LaneDoc(lane_program(d, sets, capacity), capacity, pnames, species, L, ncells, what(kind))
+        LaneDoc(
+            lane_program(d, sets, min(capacity, LANE_CHUNK)), capacity > LANE_CHUNK ? lane_program(d, sets, capacity) : nothing,
+            capacity, pnames, species, L, ncells, what(kind)
+        )
     catch e
         e isa InterruptException && rethrow()
         e isa ConfigError && rethrow()
@@ -462,7 +504,7 @@ function eval_requests(reqs::Vector{LaneRequest})
                 end
                 ts[l] = r.t
             end
-            EarthSciAST.rhs!(w.du, d.lp, w.ws, w.u, w.aux, chunk[1].P, view(ts, 1:nb), chunk[1].fs, w.cells, nb)
+            lane_call!(d, w, chunk[1].P, view(ts, 1:nb), chunk[1].fs, nb)
             for l in 1:nb
                 push!(out, Float64[w.du[(e - 1) * L + l] for e in 1:d.nu])
             end

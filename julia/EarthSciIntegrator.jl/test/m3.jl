@@ -184,8 +184,9 @@ end
     end
 
     # §9.3: for every cell, the lane-program values of rhs, jac and ft at
-    # capacities 1, 3 and 8, with the cell in every lane position and with
-    # padding, equal the whole-domain values bit for bit.
+    # capacities 1, 3, 8 and 12 (above `LANE_CHUNK`: calls of 9 lanes or more
+    # take the wide program, smaller ones the narrow), with the cell in every
+    # lane position and with padding, equal the whole-domain values bit for bit.
     @testset "lane programs are lane-exact" begin
         case = only_case(cases, "m3.reseact_mini.cell")
         if isempty(pat) || occursin(Regex(pat), case["id"])
@@ -210,7 +211,7 @@ end
             whole_J = BlockJacobian{Float64}(nc, 3)
             jac!(op, whole_J, u, p, t)
             bad = 0
-            for cap in (1, 3, 8)
+            for cap in (1, 3, 8, 12)
                 lo = lane_ops(op, species, cap, pp.prob.pnames, pp.prob.tspan)
                 for c in 1:nc, pos in 1:cap, nb in (cap, max(pos, cap - 1))
                     pos <= nb || continue
@@ -350,7 +351,12 @@ end
         case = Dict{String, Any}("id" => "m3.second_set", "run_config" => rc, "tspan" => [0.0, 3600.0], "saveat" => [600.0 * k for k in 1:6])
         whole, _ = m3_run(case, Dict{String, Any}("lanes" => 8); whole_state = true)
         @test whole.retcode == "Success"
-        for v in (Dict("lanes" => 1), Dict("lanes" => 3), Dict("lanes" => 8), Dict("lanes" => 8, "threads" => 4), Dict("lanes" => 3, "shards" => 7, "threads" => 2))
+        # Capacity 12 exceeds `LANE_CHUNK`: calls of 9 lanes or more take the wide
+        # program, smaller ones the narrow.
+        for v in (
+                Dict("lanes" => 1), Dict("lanes" => 3), Dict("lanes" => 8), Dict("lanes" => 8, "threads" => 4),
+                Dict("lanes" => 3, "shards" => 7, "threads" => 2), Dict("lanes" => 12, "threads" => 2),
+            )
             run, _ = m3_run(case, Dict{String, Any}(v))
             why = bitwise_diff(whole, run)
             @test why === nothing
