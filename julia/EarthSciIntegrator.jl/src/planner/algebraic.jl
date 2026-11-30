@@ -1044,12 +1044,40 @@ function bound_observeds(ctx, op)
 end
 
 """
+The parameters `adjoint.wrt` names (§6.6, M4), in code-point order: the
+scalar parameters other than data-fed ones that a `params:` entry matches
+(`params:numeric`: those with a numeric default) and the array parameters
+other than data-fed ones that a `fields:` entry matches, as §7.6 matches
+them. A right-hand-side operator's parameter products have their columns.
+"""
+function wrt_parameter_list(ctx)
+    m = ctx.model
+    scalars = [p for p in m.params if !haskey(m.shapes, p) && !is_forcing(m, p)]
+    arrays = [p for p in m.params if haskey(m.shapes, p) && !is_forcing(m, p)]
+    out = Set{String}()
+    for w in ctx.config["adjoint"]["wrt"]
+        w == "u0" && continue
+        prefix, pat = split(String(w), ':'; limit = 2)
+        if prefix == "params" && pat == "numeric"
+            union!(out, [p for p in scalars if m.flat.parameters[p].default isa Real])
+        elseif prefix == "params"
+            union!(out, [p for p in scalars if glob_match(pat, p)])
+        elseif prefix == "fields"
+            union!(out, [p for p in arrays if glob_match(pat, p)])
+        end
+    end
+    return sort!(collect(out))
+end
+
+"""
 §6.6: EarthSciASTDiff's `vjp` product on the parameters axis of the derived
 document `src`, written as §6.2 writes the Jacobian document (no `ic`
-equations, every state a `default`), and its io for the plan entry.
+equations, every state a `default`), and its io for the plan entry. With
+`parameters`, the axis has only those columns (a right-hand-side
+operator's: the parameters `adjoint.wrt` names, M4).
 """
-function parameter_product(src)
-    doc, io = EarthSciASTDiff.vjp_document(src.flat; wrt = :parameters, data_sources = src.file.data_sources)
+function parameter_product(src; parameters = nothing)
+    doc, io = EarthSciASTDiff.vjp_document(src.flat; wrt = :parameters, data_sources = src.file.data_sources, parameters)
     drop_ic!(doc["models"])
     default_states!(doc["models"])
     js = Dict{String, Any}(
@@ -1099,7 +1127,10 @@ function second_order_documents!(b, ctx, op, stages::Int, timed::Bool)
     for (kind, wrt, n) in want
         any(d -> first(d) == kind, docs) && continue
         doc, io = try
-            EarthSciASTDiff.hvp_document(src.flat; stages = n, wrt, data_sources = src.file.data_sources)
+            EarthSciASTDiff.hvp_document(
+                src.flat; stages = n, wrt, data_sources = src.file.data_sources,
+                parameters = wrt[2] === :parameters ? wrt_parameter_list(ctx) : nothing
+            )
         catch e
             e isa PlannerRefusal && rethrow()
             refuse("band_model_failed", "/model", "EarthSciASTDiff refused operator $(op.name)'s $kind product: " * sprint(showerror, e))
@@ -1128,7 +1159,7 @@ function product_documents!(b, ctx, op)
     haskey(b.products, op.name) && return b.products[op.name]
     docs = Tuple{String, Any}[]
     ios = Dict{String, Any}()
-    d, io = parameter_product(artifacts!(b, ctx, op).rhs)
+    d, io = parameter_product(artifacts!(b, ctx, op).rhs; parameters = is_algebraic(op) ? nothing : wrt_parameter_list(ctx))
     push!(docs, ("vjp", d))
     ios["vjp"] = io
     if is_algebraic(op) && !isempty(bound_observeds(ctx, op))

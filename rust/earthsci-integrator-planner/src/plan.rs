@@ -835,6 +835,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     // §6.6 (M4): a right-hand-side operator's parameter product, when the
     // run config's `adjoint.wrt` names a parameter.
     if wrt_names_parameters(&planned.run_config) {
+        let wrt_params = settings::wrt_parameter_list(&planned.run_config, &planned.model);
         for (name, doc) in &rhs_docs {
             if planned.operators[name].is_algebraic() {
                 continue;
@@ -844,6 +845,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             let sv = view.sysview().map_err(|e| {
                 internal(format!("operator {name}: {}", astdiff::astdiff_message(e)))
             })?;
+            let sv = sv.with_parameters(Some(&wrt_params));
             let (d, io) = derived::parameter_product(&sv)?;
             frozen_docs
                 .entry(name.clone())
