@@ -1060,22 +1060,31 @@ function parameter_product(src)
 end
 
 """
+Whether the run config's `adjoint.wrt` names a parameter: an entry with the
+prefix `params:` or `fields:` (§6.6, M4).
+"""
+wrt_names_parameters(config) = haskey(config, "adjoint") &&
+    any(w -> startswith(String(w), "params:") || startswith(String(w), "fields:"), config["adjoint"]["wrt"])
+
+"""
     product_documents!(b, ctx, op) -> (Vector{(kind, DerivedDocument)}, io)
 
-An algebraic operator's parameter products when the run config has
-`adjoint` (§6.6): `vjp` of its residual document, and `frozen_vjp` of its
-frozen residual document when a bound of its unknowns references a
-state-free observed.
+An operator's parameter products (§6.6). An algebraic operator's, when the
+run config has `adjoint`: `vjp` of its residual document, and `frozen_vjp`
+of its frozen residual document when a bound of its unknowns references a
+state-free observed. A right-hand-side operator's, when the run config's
+`adjoint.wrt` names a parameter (M4): `vjp` of its right-hand-side document.
 """
 function product_documents!(b, ctx, op)
-    haskey(ctx.config, "adjoint") || return (Tuple{String, Any}[], Dict{String, Any}())
+    (is_algebraic(op) ? haskey(ctx.config, "adjoint") : wrt_names_parameters(ctx.config)) ||
+        return (Tuple{String, Any}[], Dict{String, Any}())
     haskey(b.products, op.name) && return b.products[op.name]
     docs = Tuple{String, Any}[]
     ios = Dict{String, Any}()
     d, io = parameter_product(artifacts!(b, ctx, op).rhs)
     push!(docs, ("vjp", d))
     ios["vjp"] = io
-    if !isempty(bound_observeds(ctx, op))
+    if is_algebraic(op) && !isempty(bound_observeds(ctx, op))
         fr = only(d for (k, d) in frozen_documents!(b, ctx, op) if k == "frozen_residual")
         d2, io2 = parameter_product(fr)
         push!(docs, ("frozen_vjp", d2))

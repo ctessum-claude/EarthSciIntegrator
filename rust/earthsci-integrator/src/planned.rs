@@ -193,6 +193,9 @@ pub struct PlannedOperator {
     /// (program-layout offset of its `J_k` element, row DOF, column DOF).
     /// Ghost reads (a column outside its variable's extent) are left out.
     pub(crate) points: Vec<(usize, usize, usize)>,
+    /// The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when
+    /// the plan gives one: `vjp_p` (§8.3).
+    pub(crate) vjp: Option<crate::algebraic::Product>,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
     /// The first evaluation fault (see [`Operator::fault`]).
@@ -339,11 +342,12 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn provides(&self, call: Call) -> bool {
         // ft from the time-derivative document (or zero for an operator
-        // that does not depend on t, §8.3, D102); vjp_p and the
-        // second-order calls wait for U7 and U8.
+        // that does not depend on t, §8.3, D102); vjp_p from the parameter
+        // product (§6.6, M4); the second-order calls wait for U8.
         match call {
             Call::Rhs | Call::JvpU | Call::VjpU | Call::Jac => true,
             Call::Ft => !self.depends_on_t || self.time.is_some(),
+            Call::VjpP => self.vjp.is_some(),
             _ => false,
         }
     }
@@ -370,6 +374,18 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
     }
     fn jvp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, v: &[T]) {
         self.jprod(out, u, p, t, v, false)
+    }
+    fn vjp_p(&self, out: &mut [f64], u: &[T], p: &[f64], t: f64, w: &[T]) {
+        let Some(pr) = &self.vjp else {
+            unimplemented!("{}: vjp_p without a parameter product", self.name)
+        };
+        let x: Vec<f64> = u.iter().map(|v| v.to_f64()).collect();
+        let wf: Vec<f64> = w.iter().map(|v| v.to_f64()).collect();
+        if let Err(e) = pr.0.add(out, &x, p, t, &wf, &[]) {
+            // NaN in every parameter cotangent: never mistaken for a gradient.
+            self.record("parameter product", e);
+            out.iter_mut().for_each(|o| *o = f64::NAN);
+        }
     }
     fn vjp_u(&self, out: &mut [T], u: &[T], p: &[f64], t: f64, w: &[T]) {
         self.jprod(out, u, p, t, w, true)
@@ -954,9 +970,16 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             }
             _ => None,
         };
-        operators.push(Arc::new(build_operator(
-            name, entry, &m.dofs, m.ncells, rhs, jacobian, time_doc,
-        )?));
+        // §6.6 (M4): a right-hand-side operator's parameter product.
+        let vjp = match docs.get(&(name.clone(), "vjp".to_string())) {
+            Some(path) => Some(crate::algebraic::Product(Arc::new(PlannedProduct::load(
+                dir, tspan, name, &entry["vjp"], &m.dofs, None, &m.params, &forcing, &timeline, path,
+            )?))),
+            None => None,
+        };
+        let mut op = build_operator(name, entry, &m.dofs, m.ncells, rhs, jacobian, time_doc)?;
+        op.vjp = vjp;
+        operators.push(Arc::new(op));
     }
 
     // The problem: names and layout for run configs' variable references.
@@ -1730,6 +1753,7 @@ fn build_operator(
         jacobian,
         points,
         time,
+        vjp: None,
         acc: Mutex::new(Vec::new()),
         fault: Mutex::new(None),
     })

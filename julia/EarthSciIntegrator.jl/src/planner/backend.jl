@@ -835,7 +835,7 @@ function derived_and_validation(b::DiffBackend, ctx, schedule = nothing)
             op.structure["time_bands"] = Any[band_json(en) for en in b.ops[o].time_entries]
         end
         is_algebraic(op) && append!(docs, frozen_documents!(b, ctx, op))
-        is_algebraic(op) && append!(docs, first(product_documents!(b, ctx, op)))
+        append!(docs, first(product_documents!(b, ctx, op)))
         for (kind, d) in docs
             # SHA's `sha256(::String)` re-hashes the whole string for every
             # block (its copy's alias check takes the string's `objectid`), so a

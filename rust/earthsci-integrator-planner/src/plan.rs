@@ -27,6 +27,18 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// Whether the run config's `adjoint.wrt` names a parameter: an entry with
+/// the prefix `params:` or `fields:` (§6.6, M4).
+pub fn wrt_names_parameters(rc: &RunConfig) -> bool {
+    rc.at("/adjoint/wrt")
+        .and_then(Value::as_array)
+        .is_some_and(|ws| {
+            ws.iter().filter_map(Value::as_str).any(|w| {
+                w.starts_with("params:") || w.starts_with("fields:")
+            })
+        })
+}
+
 /// What the caller may give besides the run config.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -820,6 +832,28 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     }
 
     // Pass 6: the derived documents.
+    // §6.6 (M4): a right-hand-side operator's parameter product, when the
+    // run config's `adjoint.wrt` names a parameter.
+    if wrt_names_parameters(&planned.run_config) {
+        for (name, doc) in &rhs_docs {
+            if planned.operators[name].is_algebraic() {
+                continue;
+            }
+            let view = astdiff::FlatView::of_document(doc.clone())
+                .map_err(|m| internal(format!("operator {name}: {m}")))?;
+            let sv = view
+                .sysview()
+                .map_err(|e| internal(format!("operator {name}: {}", astdiff::astdiff_message(e))))?;
+            let (d, io) = derived::parameter_product(&sv)?;
+            frozen_docs
+                .entry(name.clone())
+                .or_default()
+                .push(("vjp", derived::to_bytes(&d)));
+            let mut ios = Map::new();
+            ios.insert("vjp".into(), io);
+            planned.products.insert(name.clone(), ios);
+        }
+    }
     for (name, doc) in &rhs_docs {
         planned.documents.insert(
             name.clone(),

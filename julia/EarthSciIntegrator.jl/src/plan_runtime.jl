@@ -196,6 +196,23 @@ function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
 end
 
 """
+    ParamProduct
+
+A parameter product document (spec/plan.md §6.6) of an algebraic or a right-hand-side operator bound to its own layout of
+`n` DOFs: `src[j]` is the DOF of source-layout DOF `j` (the model's layout
+for a residual document, the frozen layout for a frozen residual document),
+`lam[j]` the DOF of its cotangent input (0 for a state with none), and `out`
+the `(parameter index, output DOF)` of each scalar parameter of the run.
+"""
+struct ParamProduct
+    doc::Any
+    n::Int
+    src::Vector{Int}
+    lam::Vector{Int}
+    out::Vector{Tuple{Int, Int}}
+end
+
+"""
     BandCache
 
 The values of a planned operator's band points at the last linearization
@@ -255,6 +272,10 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
     time_points::Vector{NTuple{3, Int}}
     time_rows::Vector{String}    # the row variable of each time band field J_k
     time_fs::EpochSetRef
+    # The parameter product `<op>.vjp.esm` (spec/plan.md §6.6, M4), when the
+    # plan gives one, and its document's set of the epoch it last evaluated in.
+    vjp::Union{Nothing, ParamProduct}
+    vjp_fs::EpochSetRef
 end
 
 forcing_boundary(op::PlannedOperator, t) = op.forcing !== nothing && is_epoch_start(op.forcing, t)
@@ -291,7 +312,9 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 # §8.3 (D102): `ft` is provided by an operator that does not depend on t (zero)
 # and by one the plan gives a time-derivative document.
 provides(op::PlannedOperator, call::Symbol) =
-    call === :ft ? (!op.depends_on_t || op.time !== nothing) : invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
+    call === :ft ? (!op.depends_on_t || op.time !== nothing) :
+    call === :vjp_p ? op.vjp !== nothing :
+    invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
 
 function ft!(op::PlannedOperator, out, u, p, t)
     op.depends_on_t || return out
@@ -302,6 +325,20 @@ function ft!(op::PlannedOperator, out, u, p, t)
         end
         out
     end
+end
+
+"""
+`vjp_p` (spec/operator-interface.md §8.3, M4): the operator's parameter
+product `<op>.vjp.esm` (spec/plan.md §6.6) evaluated at the model state `u`
+with its cotangent inputs set to `w` (model-sized), its outputs added into
+`out` at the parameters' indices. Parameters the operator does not read add
+nothing.
+"""
+function vjp_p!(op::PlannedOperator, out, u, p, t, w)
+    P = op.vjp
+    P === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no parameter product (spec/plan.md §6.6)"))
+    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, op.vjp_fs)
+    return product!(P, out, u, p, t, w, fs)
 end
 
 function rhs!(op::PlannedOperator, out, u, p, t)
@@ -404,7 +441,7 @@ writes(o::LeafOperator, N) = o.writes
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
-    call === :ft ? provides(o.op, :ft) : invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+    call in (:ft, :vjp_p) ? provides(o.op, call) : invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
 
 """
 `op` bound to a leaf invocation that starts from the model state `u`
@@ -490,6 +527,15 @@ function vjp_u!(o::LeafOperator, out, x, p, t, w)
             end
             out
         end
+    end
+end
+
+"""`vjp_p` of a leaf's operator: the leaf's cotangent `w` is spread to the model state, zero at the states the leaf does not advance."""
+function vjp_p!(o::LeafOperator, out, x, p, t, w)
+    return with_full_state(o, x) do u
+        wm = zeros(length(u))
+        place!(wm, o.leaf.dofs, w)
+        vjp_p!(o.op, out, u, p, t, wm)
     end
 end
 
@@ -689,7 +735,10 @@ function plan_problem(
         bitwise_same(u0, x0) ||
             throw(ConfigError("operator '$n': derived/$n.rhs.esm gives another initial state than derived/$(first(names)).rhs.esm"))
         tdoc = haskey(timed, n) ? bind_document(timed[n], L, pnames, n) : nothing
-        op = planned_operator(n, plan["operators"][n], L, r, j, tdoc)
+        # §6.6 (M4): a right-hand-side operator's parameter product.
+        entry = plan["operators"][n]
+        vj = first_kind(n) == "rhs" && haskey(entry, "vjp") ? param_product(n, "vjp", entry, L, pnames, doc) : nothing
+        op = planned_operator(n, entry, L, r, j, tdoc, vj)
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
@@ -876,7 +925,8 @@ end
 
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
-    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef()
+    op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
+    op.vjp, EpochSetRef()
 )
 
 """
@@ -910,7 +960,7 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing)
+function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, vjp = nothing)
     st = entry["structure"]
     bands = BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
@@ -949,7 +999,7 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
     return PlannedOperator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
-        bandpts, time, tpoints, trows, EpochSetRef()
+        bandpts, time, tpoints, trows, EpochSetRef(), vjp, EpochSetRef()
     )
 end
 
