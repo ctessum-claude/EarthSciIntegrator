@@ -301,6 +301,22 @@ function build_functional(f::AbstractDict, prob::ToyProblem)
     var = String(f[String(red)])
     over = Symbol(f["over"])
     dofs = copy(variable_dofs(prob, var))
+    if haskey(f, "where") && haskey(prob.dims, var)
+        # A planned array variable: its cells column-major over its index
+        # sets; `where` keeps the cells inside each named set's range.
+        sets = first.(prob.dims[var])
+        L = last.(prob.dims[var])
+        sel = Dict{Int, Tuple{Int, Int}}()
+        for (set, r) in f["where"]
+            d = findfirst(==(String(set)), sets)
+            d === nothing && throw(ConfigError("functional variable $var has no index set '$set' (its sets: $(join(sets, ", ")))"))
+            lo, hi = r isa Integer ? (r, r) : (r[1], r[2])
+            (1 <= lo <= hi <= L[d]) || throw(ConfigError("where $set = $r is out of range"))
+            sel[d] = (lo, hi)
+        end
+        keep = [all(d -> !haskey(sel, d) || sel[d][1] <= c[d] <= sel[d][2], eachindex(L)) for c in CartesianIndices(Tuple(L))]
+        return Functional(red, dofs[vec(keep)], over)
+    end
     if haskey(f, "where")
         for (set, sel) in f["where"]
             set == "cell" || throw(ConfigError("$(prob.name) has no index set '$set'"))

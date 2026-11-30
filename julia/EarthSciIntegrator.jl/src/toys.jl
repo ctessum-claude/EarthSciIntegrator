@@ -28,8 +28,13 @@ struct ToyProblem
     # The algebraic operators' unknowns and bounds, by operator name
     # (AlgebraicInfo, algebraic_runtime.jl); empty for a problem without any.
     algebraic::Dict{String, Any}
+    # A planned problem's array variables' index sets and extents, in shape order (an
+    # `adjoint.functional.where` selects along them, spec/run-config.md §7.2);
+    # empty for a hand-written problem, whose arrays are over `cell`.
+    dims::Dict{String, Vector{Pair{String, Int}}}
 end
-ToyProblem(args::Vararg{Any, 12}) = ToyProblem(args..., Dict{String, Any}())
+ToyProblem(args::Vararg{Any, 12}) = ToyProblem(args..., Dict{String, Any}(), Dict{String, Vector{Pair{String, Int}}}())
+ToyProblem(args::Vararg{Any, 13}) = ToyProblem(args..., Dict{String, Vector{Pair{String, Int}}}())
 
 """The 1-based DOF indices of variable `name`."""
 function variable_dofs(prob::ToyProblem, name::AbstractString)

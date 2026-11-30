@@ -953,9 +953,18 @@ function plan_problem(
         x => collect((L.offset[x] + 1):(L.offset[x] + prod(L.extents[x]; init = 1))) for x in sort!(collect(keys(L.offset)))
     ]
     name = String(get(get(plan["inputs"], "model", Dict()), "path", "plan"))
+    # Each array state's index sets (spec/run-config.md §7.2's `where`), as
+    # the first operator's right-hand-side document declares them.
+    rjson = JSON.parsefile(joinpath(dir, "derived/$(first(names)).$(first_kind(first(names))).esm"))
+    dims = Dict{String, Vector{Pair{String, Int}}}()
+    for x in keys(L.offset)
+        isempty(L.extents[x]) && continue
+        sets = declared_shape(rjson, x, first(names))
+        length(sets) == length(L.extents[x]) && (dims[x] = [s => e for (s, e) in zip(sets, L.extents[x])])
+    end
     prob = ToyProblem(
         name, length(L.names), u0, p, pnames, tspan, ops, Dict{String, AbstractMapOperator}(), variables,
-        Function[], nothing, false, algebraic
+        Function[], nothing, false, algebraic, dims
     )
     return PlanProblem(prob, plan, L, F)
 end
