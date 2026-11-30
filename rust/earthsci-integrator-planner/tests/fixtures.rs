@@ -19,6 +19,15 @@ use earthsci_integrator_planner::{jcs, plan, validation, Options, Planned};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// Cases whose plans need EarthSciASTDiff's Rust `jacobian_bands2_view`
+/// for their second-order products (spec/plan.md §6.6, D129), which 0.8.0
+/// lacks: the Rust planner refuses them (checked by `julia_only_cases`)
+/// and the goldens are Julia's; the Rust runtime loads those goldens.
+const JULIA_ONLY: &[(&str, &str)] = &[
+    ("reseact_mini", "adjoint_rosenbrock"),
+    ("toy_robertson", "adjoint_rodas4"),
+];
+
 const CASES: &[(&str, &str)] = &[
     ("column_contraction", "auto"),
     ("cross_component_term", "by-label"),
@@ -253,10 +262,30 @@ fn every_case_is_listed() {
     found.sort();
     let mut listed: Vec<(String, String)> = CASES
         .iter()
+        .chain(JULIA_ONLY)
         .map(|(f, c)| (f.to_string(), c.to_string()))
         .collect();
     listed.sort();
     assert_eq!(found, listed, "CASES must list every fixture case");
+}
+
+/// The Rust planner refuses the second-order products until EarthSciASTDiff
+/// releases `jacobian_bands2_view` (D129), naming it.
+#[test]
+fn julia_only_cases() {
+    for (fixture, case) in JULIA_ONLY {
+        let e = plan(
+            &run_config(fixture, case),
+            &Options::default(),
+            &AstDiffBands,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{fixture}/{case}: planned; move it to CASES"));
+        assert!(
+            e.to_string().contains("jacobian_bands2_view"),
+            "{fixture}/{case}: {e}"
+        );
+    }
 }
 
 /// Every case plans; its plan validates; its derived documents load and

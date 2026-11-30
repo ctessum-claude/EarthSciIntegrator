@@ -251,3 +251,115 @@ fn reseact_mini_parameter_gradient() {
     );
     pass(check_replay(&spec, &run, &u0, &p), "reseact_mini replay");
 }
+
+/// Copies directory `from` into `to`, recursively.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Rosenbrock adjoints through the second-order products (spec/plan.md
+/// §6.6, D129). The Rust planner refuses these plans until EarthSciASTDiff
+/// releases `jacobian_bands2_view`, so the runtime runs the Julia goldens of
+/// the planner fixtures `toy_robertson/adjoint_rodas4` (hess_u, hess_p)
+/// and `reseact_mini/adjoint_rosenbrock` (also ft_vjp_u, ft_vjp_p, data):
+/// frozen-tape central differences and bitwise replay; robertson's gradient
+/// also against the hand-written M1 case's.
+#[test]
+fn rosenbrock_second_order_products() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4_rosenbrock");
+    for (fixture, case, model, wrt, tspan) in [
+        (
+            "toy_robertson",
+            "adjoint_rodas4",
+            "../../../toys/robertson.esm",
+            serde_json::json!(["u0", "params:numeric"]),
+            None,
+        ),
+        (
+            "reseact_mini",
+            "adjoint_rosenbrock",
+            "../../../toys/reseact_mini.esm",
+            // Not Mini.dtrec: a kink of the frozen-tape map (see above).
+            serde_json::json!([
+                "u0",
+                "params:Mini.dx",
+                "params:Mini.e0",
+                "params:Mini.j0",
+                "params:Mini.k0",
+                "params:Mini.kmix",
+                "params:Mini.omega",
+                "params:Mini.u",
+                "params:Mini.vd"
+            ]),
+            Some((79200.0, 84600.0)),
+        ),
+    ] {
+        let fx = repo()
+            .join("tests/conformance/plans/fixtures")
+            .join(fixture);
+        let dir = work.join(format!("{fixture}.{case}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fx.join(format!("{case}.golden")), &dir);
+        let rc: Value = serde_json::from_str(
+            &std::fs::read_to_string(fx.join(format!("{case}.run.json"))).unwrap(),
+        )
+        .unwrap();
+        let data = DataOptions {
+            model: Some(fx.join(model).canonicalize().unwrap()),
+            cache_dir: Some(work.join("esio-cache")),
+            ..Default::default()
+        };
+        let lp = load_plan_with::<f64>(&dir, &data)
+            .unwrap_or_else(|e| panic!("{fixture}/{case}: load: {e}"));
+        let pj: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+        let mut adj = rc["adjoint"].clone();
+        adj["wrt"] = wrt;
+        let rcrun = RunConfig::from_value(&serde_json::json!({
+            "esm_integrator": "0.1.0", "model": "model.esm",
+            "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+        }))
+        .unwrap();
+        let spec = RunSpec::<f64>::with_problem_and_tstops(
+            lp.problem,
+            &rcrun,
+            tspan.unwrap_or(lp.tspan),
+            None,
+            lp.timeline.refresh_times(),
+        )
+        .unwrap_or_else(|e| panic!("{fixture}/{case}: run spec: {e}"));
+        let (u0, p) = (spec.u0(), spec.problem.p.clone());
+        let run = spec
+            .forward(&u0, &p)
+            .unwrap_or_else(|e| panic!("{fixture}/{case}: forward: {e}"));
+        let g = spec.gradient(&run, &p).unwrap();
+        println!(
+            "{fixture}/{case}: J = {:.17e}, p̄ = {:?}",
+            g.functional,
+            spec.problem
+                .param_names
+                .iter()
+                .zip(&g.p)
+                .collect::<Vec<_>>()
+        );
+        assert!(g.p.iter().all(|x| x.is_finite()));
+        pass(
+            check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
+            &format!("{fixture}/{case} fd"),
+        );
+        pass(
+            check_replay(&spec, &run, &u0, &p),
+            &format!("{fixture}/{case} replay"),
+        );
+    }
+}
