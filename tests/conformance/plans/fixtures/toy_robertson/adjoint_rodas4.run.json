@@ -1,6 +1,6 @@
 {
   "esm_integrator": "0.1.0",
-  "description": "robertson.Rodas4.adaptive planned with an adjoint with respect to u0 and every parameter (M4, D129): the kinetics operator gets its vjp, hess_u and hess_p products.",
+  "description": "robertson.Rodas4.adaptive planned with an adjoint with respect to u0 and every parameter (M4, D130): the kinetics operator gets its vjp, hess_u and hess_p products.",
   "model": "../../../toys/robertson.esm",
   "operators": {
     "kinetics": {

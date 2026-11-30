@@ -266,7 +266,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// Rosenbrock adjoints through the second-order products (spec/plan.md
-/// §6.6, D129). The Rust planner refuses these plans until EarthSciASTDiff
+/// §6.6, D130). The Rust planner refuses these plans until EarthSciASTDiff
 /// releases `jacobian_bands2_view`, so the runtime runs the Julia goldens of
 /// the planner fixtures `toy_robertson/adjoint_rodas4` (hess_u, hess_p)
 /// and `reseact_mini/adjoint_rosenbrock` (also ft_vjp_u, ft_vjp_p, data):
