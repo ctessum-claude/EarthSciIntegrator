@@ -118,8 +118,14 @@ function forcing_set_for(F::ForcingRuntime, prog, t::Real, cache::EpochSetRef)
     ks, kt = key
     bt = epoch_buffers(F, kt)
     bs = ks == kt ? bt : epoch_buffers(F, ks)
+    # A slot that is not data-fed is a gridded field's (M4), filled from the
+    # parameter vector at each call (`evaluate`); here it keeps its default.
+    dflt = EarthSciAST.default_forcing_set(prog)
     fs = EarthSciAST.forcing_set(
-        prog, [F.records[s.name] == 2 ? bt[s.name] : bs[s.name] for s in EarthSciAST.forcing_slots(prog)]
+        prog, [
+            !haskey(F.records, s.name) ? dflt.bufs[k] : F.records[s.name] == 2 ? bt[s.name] : bs[s.name]
+                for (k, s) in enumerate(EarthSciAST.forcing_slots(prog))
+        ]
     )
     cache[] = EpochSet(key, fs)
     return fs

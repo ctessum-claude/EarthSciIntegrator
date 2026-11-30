@@ -241,8 +241,9 @@ function build_run(
                 wrt_u0 = true
             elseif startswith(w, "params:")
                 pat = w[8:end]
-                sel = pat == "numeric" ? collect(1:length(prob.pnames)) :
-                    findall(n -> occursin(_glob(pat), n), prob.pnames)
+                # A gridded field's elements (`f[i,j]`, M4) are `fields:`'s.
+                scal = [i for (i, n) in enumerate(prob.pnames) if !occursin('[', n)]
+                sel = pat == "numeric" ? scal : [i for i in scal if occursin(_glob(pat), prob.pnames[i])]
                 # A name refers to one parameter, refused when bound by bind_dt
                 # (run-config §8 rule 11); a pattern skips bound ones and is
                 # refused when it then matches nothing, as in the Rust implementation.
@@ -252,8 +253,16 @@ function build_run(
                 sel = setdiff(sel, bound)
                 isempty(sel) && throw(ConfigError("wrt '$w' matches nothing"))
                 append!(wrt_p, sel)
+            elseif startswith(w, "fields:")
+                # A gridded field (M4): its elements, which a planned problem
+                # holds as parameters `f[i,j,…]` when it was built with the
+                # field (plan_problem's `fields`).
+                pat = _glob(w[8:end])
+                sel = [i for (i, n) in enumerate(prob.pnames) if occursin('[', n) && occursin(pat, first(split(n, '[')))]
+                isempty(sel) && throw(ConfigError("wrt '$w' matches no field of the problem (a planned problem holds a field when built with it)"))
+                append!(wrt_p, sel)
             else
-                throw(UnsupportedError("wrt '$w': only u0 and params are implemented in this stage"))
+                throw(UnsupportedError("wrt '$w': only u0, params and fields are implemented in this stage"))
             end
         end
         sort!(unique!(wrt_p))

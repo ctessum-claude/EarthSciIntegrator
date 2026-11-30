@@ -124,3 +124,88 @@ end
         @test last(OUTCOMES).passed
     end
 end
+
+# A gridded field (M4): reseact_mini with its NO source scaled by the
+# emission-scale field Mini.escale[lon, lat] (planner fixture
+# reseact_mini/adjoint_fields), the problem built with the field as an input.
+# With escale ≡ 1 the source is e0·escale[i,j]·max(0, 2 - k), so
+# Σ_ij ∂J/∂escale[i,j] = e0 ∂J/∂e0 exactly (up to roundoff). Central
+# differences on the field elements and e0, bitwise replay, and the exact dot
+# product with the field's directions zero (its dual tangent is not carried).
+@testset "M4: reseact_mini emission-scale field" begin
+    fx = joinpath(PFIX, "reseact_mini")
+    rc = JSON.parsefile(joinpath(fx, "adjoint_fields.run.json"))
+    rc["model"] = normpath(joinpath(fx, rc["model"]))
+    dir = mktempdir()
+    cfg = joinpath(dir, "adjoint_fields.run.json")
+    write(cfg, JSON.json(rc))
+    pd = joinpath(dir, "plan")
+    write_plan(plan(cfg; tspan = [79200.0, 84600.0]), pd)
+    pp = plan_problem(pd; fields = ["Mini.escale"])
+    fieldidx = findall(n -> startswith(n, "Mini.escale["), pp.prob.pnames)
+    @test length(fieldidx) == 24
+    adj = Dict{String, Any}(
+        "functional" => rc["adjoint"]["functional"],
+        "wrt" => ["u0", "params:Mini.e0", "params:Mini.k0", "fields:Mini.escale"]
+    )
+    run = forward!(
+        build_run(
+            Dict{String, Any}(
+                "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"],
+                "step" => pp.plan["step"], "adjoint" => adj
+            ); tspan = pp.prob.tspan, prob = pp.prob
+        )
+    )
+    @test run.retcode == "Success"
+    @test sort(run.wrt_p) == sort(vcat(findfirst(==("Mini.e0"), run.prob.pnames), findfirst(==("Mini.k0"), run.prob.pnames), fieldidx))
+    _, _, p̄ = gradient(run)
+    ke0 = findfirst(==("Mini.e0"), run.prob.pnames)
+    @test isapprox(sum(p̄[fieldidx]), run.p[ke0] * p̄[ke0]; rtol = 1.0e-10)
+    # The field's gradient varies over the grid (the photolysis phase is
+    # per longitude).
+    @test length(unique(round.(p̄[fieldidx]; sigdigits = 8))) > 1
+    case = Dict{String, Any}("id" => "m4.reseact_mini.adjoint_fields")
+    pmask = [!startswith(n, "Mini.escale[") for n in run.prob.pnames]
+    check_dot_product(case, run, Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12); pmask)
+    @test last(OUTCOMES).passed
+    for chk in (Dict{String, Any}("check" => "replay"), Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]))
+        CHECKS[chk["check"]](case, run, chk)
+        @test last(OUTCOMES).passed
+    end
+end
+
+# A gridded field on a toy (planner fixture field_source): u_i' = -k u_i +
+# e s_i c_i, c_i = 1 + (i-1)/4, J = Σ_i u_i(2), so ∂J/∂s_i = e c_i (1 -
+# e^{-2k})/k; the source is linear in e·s_i, so Σ_i s_i ∂J/∂s_i = e ∂J/∂e.
+@testset "M4: toy gridded field" begin
+    fx = joinpath(PFIX, "field_source")
+    dir = mktempdir()
+    pd = joinpath(dir, "plan")
+    write_plan(plan(joinpath(fx, "auto.run.json")), pd)
+    pp = plan_problem(pd; fields = ["Box.s"])
+    rc = JSON.parsefile(joinpath(fx, "auto.run.json"))
+    run = forward!(
+        build_run(
+            Dict{String, Any}(
+                "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"],
+                "step" => pp.plan["step"], "adjoint" => rc["adjoint"]
+            ); tspan = pp.prob.tspan, prob = pp.prob
+        )
+    )
+    @test run.retcode == "Success"
+    _, _, p̄ = gradient(run)
+    at(n) = findfirst(==(n), run.prob.pnames)
+    k, e = run.p[at("Box.k")], run.p[at("Box.e")]
+    for i in 1:4
+        @test isapprox(p̄[at("Box.s[$i]")], e * (1 + (i - 1) / 4) * (1 - exp(-2k)) / k; rtol = 1.0e-8)
+    end
+    @test isapprox(sum(p̄[at("Box.s[$i]")] for i in 1:4), e * p̄[at("Box.e")]; rtol = 1.0e-12)
+    case = Dict{String, Any}("id" => "m4.field_source")
+    pmask = [!startswith(n, "Box.s[") for n in run.prob.pnames]
+    check_dot_product(case, run, Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12); pmask)
+    @test last(OUTCOMES).passed
+    for chk in (Dict{String, Any}("check" => "replay"), Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-3, 1.0e-4, 1.0e-5]))
+        CHECKS[chk["check"]](case, run, chk)
+        @test last(OUTCOMES).passed
+    end
+end

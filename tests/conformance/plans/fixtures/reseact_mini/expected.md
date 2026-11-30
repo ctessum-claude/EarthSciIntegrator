@@ -53,3 +53,9 @@ The chemistry leaf `chem` gives `TRBDF2`, `jacobian` `symbolic`, `control.dt_sco
 - **Derived documents** (§6.6): besides the four `rhs` and `jacobian` documents, `derived/chemistry.vjp.esm` and `derived/transport.vjp.esm`, kind `vjp`: EarthSciASTDiff's `vjp` product on the parameters axis of each operator's right-hand-side document, model `VjpEval`, one cotangent input per state (`_lam_Mini_NO`, `_lam_Mini_NO2`, `_lam_Mini_O3`) and one output per parameter the document declares, `_vjp_<name>` (a parameter the operator does not read has an output that is zero).
 - **Operators.** Each entry gains `vjp`: `lam` maps each state to its input, `vjp` each parameter to its output: `Mini.dtrec`, `Mini.dx`, `Mini.e0`, `Mini.j0`, `Mini.k0`, `Mini.kmix`, `Mini.omega`, `Mini.u`, `Mini.vd`. The chemistry reads the data-fed `Mini.TS` (declared with its `update`, §6.3), so it is not a column of its product; the transport's right-hand-side document declares `Mini.TS` as a plain array parameter at its default (the transport reads no data), so its product has an output `_vjp_Mini_TS`, which is zero and which a runtime does not accumulate (an array parameter, and a data-fed one).
 - **`checkpoint_schedule`** `{"kind": "all", "macro_steps": 0}` (§7.6).
+
+## adjoint_fields
+
+The model is `../../../toys/reseact_mini_fields.esm` (spec/toy-problems.md §5.1 with the NO source scaled by the emission-scale field `Mini.escale[lon, lat]`, default 1); the schedule as `adjoint_params`, with `wrt` `["u0", "params:*", "fields:Mini.escale"]` (M4, gridded fields).
+
+- **Derived documents**: as `adjoint_params`. The chemistry's `vjp` product has an output `_vjp_Mini_escale` over `[lon, lat]`, the field's cotangent; a runtime built with the field as an input (Julia `plan_problem(...; fields = ["Mini.escale"])`) accumulates it per element. The plan itself does not say which array parameters are fields: `fields:` is matched against the model's array parameters (spec/plan.md §7.6).

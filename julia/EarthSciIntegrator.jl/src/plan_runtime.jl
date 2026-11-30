@@ -69,11 +69,15 @@ struct PlanDocument{P, W}
     # For a document that reads data: its problem built again with a live
     # buffer per forcing slot (`param_arrays`), on the first dual evaluation.
     dataprob::Base.RefValue{Any}
+    # The gridded fields (array parameters an adjoint differentiates, M4)
+    # among its forcing slots: (slot index, their elements' indices in the
+    # model's parameter vector), bound with `perm`.
+    fields::Vector{Tuple{Int, UnitRange{Int}}}
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm` or `pidx`."""
-_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, fpidx = d.fpidx) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock, d.f!, d.prob, d.fpnames, fpidx, d.dataprob)
+_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, fpidx = d.fpidx, fields = d.fields) =
+    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock, d.f!, d.prob, d.fpnames, fpidx, d.dataprob, fields)
 
 """
 The slot of every state element of program `prog` in its `u`, from its state
@@ -96,22 +100,25 @@ and flattened once, and the problem is built as its program (EarthSciAST's
 than loading and lowering the document again. A build failure is a
 [`ConfigError`](@ref) naming the operator and the document.
 """
-function build_plan_document(path::AbstractString, opname::AbstractString, tspan)
+function build_plan_document(path::AbstractString, opname::AbstractString, tspan; fields::AbstractDict = Dict{String, Any}())
     # A document whose `ic` equations read one of its data-fed parameters
     # (spec/plan.md §6.3) is built twice: EarthSciAST's `rhs_program` cannot
     # yet rebuild such an `ic` equation, so the program is built without the
     # `ic` equations and the initial state from the document as written.
     prob, prog, u0 = try
         flat = EarthSciAST.flatten(EarthSciAST.load_path(path))
+        # A gridded field the run differentiates is a live buffer, so a
+        # forcing slot of the program, rather than a constant (M4).
+        pa = Dict{String, Any}(String(k) => copy(v) for (k, v) in fields if haskey(flat.parameters, String(k)))
         if ic_reads(flat, Set(fed_parameters(flat)))
             full = EarthSciAST.esm_problem(flat, tspan; compiler = :native)
             src, ic_u0 = without_ic(flat, full)
-            pp = EarthSciAST.esm_problem(src, tspan; compiler = :native, u0 = ic_u0, program_build = true)
+            pp = EarthSciAST.esm_problem(src, tspan; compiler = :native, u0 = ic_u0, program_build = true, param_arrays = pa)
             Dict(String(k) => Int(v) for (k, v) in pp.var_map) == Dict(String(k) => Int(v) for (k, v) in full.var_map) ||
                 error("its two builds lay out the states differently")
             pp, EarthSciAST.rhs_program(pp), full.u0
         else
-            prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true)
+            prob = EarthSciAST.esm_problem(flat, tspan; compiler = :native, program_build = true, param_arrays = pa)
             prob, EarthSciAST.rhs_program(prob), prob.u0
         end
     catch e
@@ -142,7 +149,7 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)))
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock(), prob.f!, prob, fpnames, Int[], Ref{Any}(nothing)
+        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock(), prob.f!, prob, fpnames, Int[], Ref{Any}(nothing), Tuple{Int, UnitRange{Int}}[]
     )
 end
 
@@ -164,7 +171,16 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
             throw(ConfigError("operator '$opname': $(basename(d.path))'s problem has parameter $s, which the model does not declare"))
             for s in d.fpnames
     ]
-    return _with(d; perm, pidx, fpidx)
+    # A field's elements are the parameters named `<field>[i,j,…]`, in
+    # column-major order (plan_problem).
+    fields = Tuple{Int, UnitRange{Int}}[]
+    for (k, sl) in enumerate(EarthSciAST.forcing_slots(d.prog))
+        first_el = findfirst(n -> startswith(n, sl.name * "["), pnames)
+        first_el === nothing && continue
+        n = prod(sl.shape; init = 1)
+        push!(fields, (k, first_el:(first_el + n - 1)))
+    end
+    return _with(d; perm, pidx, fpidx, fields)
 end
 
 function _acquire(d::PlanDocument{P, W}) where {P, W}
@@ -196,6 +212,13 @@ data), then call `f(du)` on the program's output in its own slot order, and
 return what `f` returns.
 """
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
+    if !isempty(d.fields)
+        # The fields' values come from the parameter vector (M4).
+        fs === nothing && (fs = EarthSciAST.default_forcing_set(d.prog))
+        for (k, r) in d.fields
+            fs = EarthSciAST.replace_forcing(fs, k, Float64[primal(p[i]) for i in r])
+        end
+    end
     (eltype(u) <: Float64 && eltype(p) <: Float64) || return evaluate_generic(f, d, u, p, t, fs)
     _check_f64(u, p)
     w = _acquire(d)
@@ -823,7 +846,8 @@ options, in neither the run config nor the plan.
 """
 function plan_problem(
         dir::AbstractString; cache::Union{Nothing, AbstractDict} = nothing, model::Union{Nothing, AbstractString} = nothing,
-        cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}()
+        cache_root::Union{Nothing, AbstractString} = nothing, url_overrides::AbstractDict = Dict{String, String}(),
+        fields::AbstractVector{<:AbstractString} = String[]
     )
     planfile = joinpath(dir, "plan.json")
     plan = JSON.parsefile(planfile)
@@ -835,6 +859,11 @@ function plan_problem(
     end
     names = schedule_operators(plan["schedule"])
     isempty(names) && throw(ConfigError("the plan's schedule advances no operator"))
+    # The gridded fields the run differentiates (M4): each an array parameter
+    # of the documents, built as a live buffer and fed from the parameter
+    # vector, its elements named `<field>[i,j,…]` after the scalars.
+    fieldspec = field_specs(dir, plan, names, fields)
+    fieldvals = Dict{String, Any}(f => fill(v, Tuple(ext)) for (f, (ext, v)) in fieldspec)
     function doc(op, kind)
         rel = "derived/$op.$kind.esm"
         entry = get(plan["derived"], rel, nothing)
@@ -843,12 +872,12 @@ function plan_problem(
         isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
         h = bytes2hex(sha256(read(path)))
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
-        cache === nothing && return build_plan_document(path, op, tspan)
+        cache === nothing && return build_plan_document(path, op, tspan; fields = fieldvals)
         # A derived document is self-contained (spec/plan.md §6.1: no data
         # sources, function tables or other files), so its bytes and the
         # interval determine its build; a document another plan built is
         # reused, under this plan's path.
-        d = get!(() -> build_plan_document(path, op, tspan), cache, (h, tspan))
+        d = get!(() -> build_plan_document(path, op, tspan; fields = fieldvals), cache, (h, tspan, sort!(collect(keys(fieldvals)))))
         return _with(d; path)
     end
     # An algebraic operator's first document is its residual document
@@ -879,6 +908,13 @@ function plan_problem(
     end
     pnames = sort!(collect(keys(defaults)))
     p = Float64[defaults[x] for x in pnames]
+    for f in sort!(collect(keys(fieldspec)))
+        ext, v = fieldspec[f]
+        for c in cells(ext)
+            push!(pnames, element_name(f, c))
+            push!(p, v)
+        end
+    end
     # The data (spec/operator-interface.md §8.4): the plan's model, located by
     # its `inputs` entry and checked against its hash, gives the providers.
     F, mfile, mflat = nothing, nothing, nothing
@@ -895,6 +931,7 @@ function plan_problem(
         # before any data is read.
         shapes = forcing_shapes(mflat, plan["forcing"])
         for n in names, d in alldocs(n), s in EarthSciAST.forcing_slots(d.prog)
+            haskey(fieldspec, s.name) && continue
             (s.name in readers && haskey(shapes, s.name)) || throw(
                 ConfigError("operator '$n': $(basename(d.path)) has a forcing slot $(s.name), which no operator's forcing in the plan lists")
             )
@@ -967,6 +1004,38 @@ function plan_problem(
         Function[], nothing, false, algebraic, dims
     )
     return PlanProblem(prob, plan, L, F)
+end
+
+"""
+The gridded fields `fields` of the plan in `dir` (M4): each an array
+parameter some operator's right-hand-side document declares, with its
+extents and its (scalar) default. A field no document declares, one that is
+data-fed, or one without a numeric default is refused.
+"""
+function field_specs(dir, plan, names, fields)
+    out = Dict{String, Tuple{Vector{Int}, Float64}}()
+    isempty(fields) && return out
+    for f in fields
+        haskey(get(plan, "forcing", Dict()), f) && throw(ConfigError("field $f is data-fed: its gradient is the forcing stage's"))
+        for n in names
+            kind = get(plan["operators"][n], "kind", "rhs") == "algebraic" ? "residual" : "rhs"
+            js = JSON.parsefile(joinpath(dir, "derived/$n.$kind.esm"))
+            segs = split(f, '.')
+            node = get(js["models"], segs[1], nothing)
+            for x in segs[2:(end - 1)]
+                node === nothing && break
+                node = get(get(node, "subsystems", Dict()), x, nothing)
+            end
+            v = node === nothing ? nothing : get(get(node, "variables", Dict()), segs[end], nothing)
+            (v === nothing || !haskey(v, "shape")) && continue
+            get(v, "default", nothing) isa Real || throw(ConfigError("field $f has no numeric default"))
+            ext = Int[js["index_sets"][String(X)]["size"] for X in v["shape"]]
+            out[String(f)] = (ext, Float64(v["default"]))
+            break
+        end
+        haskey(out, String(f)) || throw(ConfigError("field $f: no derived document declares it as an array parameter"))
+    end
+    return out
 end
 
 """The index sets of variable `name` as declared in a derived document's JSON (`[]` for a scalar)."""
@@ -1108,13 +1177,26 @@ function param_product(name, kind, entry, Ls::DofLayout, pnames, doc)
     end
     out = Tuple{Int, Int}[]
     for (pn, v) in io["vjp"]
-        k = findfirst(==(String(pn)), pnames)
-        # An array parameter is a constant of a planned run (M4).
-        k === nothing && continue
         x = var(String(v))
-        push!(out, (k, Lv.offset[x] + 1))
+        append!(out, parameter_outputs(String(pn), pnames, Lv, x))
     end
     return ParamProduct(d, length(Lv.names), src, lam, out)
+end
+
+"""
+The `(parameter index, output DOF)` pairs of parameter `pn`'s output
+variable `x` in a product's layout `Lv`: a scalar's one, and a gridded
+field's one per element (its parameters `pn[i,j,…]`, column-major, M4). An
+array parameter the run does not differentiate is a constant of the run and
+has none.
+"""
+function parameter_outputs(pn, pnames, Lv, x)
+    k = findfirst(==(pn), pnames)
+    k === nothing || return [(k, Lv.offset[x] + 1)]
+    k = findfirst(n -> startswith(n, pn * "["), pnames)
+    k === nothing && return Tuple{Int, Int}[]
+    n = prod(Lv.extents[x]; init = 1)
+    return [(k + e - 1, Lv.offset[x] + e) for e in 1:n]
 end
 
 """
@@ -1157,9 +1239,7 @@ function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
                 push!(out, (L.offset[c] + e, Lv.offset[x] + e))
             end
         else
-            k = findfirst(==(String(c)), pnames)
-            # An array parameter is a constant of a planned run (M4).
-            k === nothing || push!(out, (k, Lv.offset[x] + 1))
+            append!(out, parameter_outputs(String(c), pnames, Lv, x))
         end
     end
     return HvpProduct(d, length(Lv.names), src, mu, w, out, EpochSetRef())
