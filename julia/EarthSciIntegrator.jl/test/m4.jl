@@ -33,6 +33,9 @@ end
             ("m2.forced_decay.Tsit5.gradient", 1.0e-12), ("m2.forced_decay.Kvaerno3.gradient", 1.0e-10),
             ("m2.forced_decay.Theta.gradient", 1.0e-12), ("m2.forced_decay.IMEXEuler.gradient", 1.0e-12),
             ("m2.van_der_pol.stiff.TRBDF2.adaptive", 1.0e-6), ("m2.van_der_pol.stiff.Kvaerno4.adaptive", 1.0e-6),
+            # Rosenbrock leaves: the second-order products (hess_u, hess_p).
+            ("m2.van_der_pol.stiff.Rosenbrock23.adaptive", 1.0e-10), ("m2.van_der_pol.stiff.Rodas4.adaptive", 1.0e-10),
+            ("m2.robertson.Rodas4.adaptive", 1.0e-6), ("m2.advection_reaction.lie.gradient", 1.0e-6),
         )
         @testset "$id" begin
             case, c1 = m2[id], m1[id[4:end]]
@@ -60,7 +63,11 @@ end
             @test isapprox(ū0, ū1; rtol)
             for (k, n) in enumerate(run.prob.pnames)
                 k1 = findfirst(==(split(n, "."; limit = 2)[2]), r1.prob.pnames)
-                @test isapprox(p̄[k], p̄1[k1]; rtol)
+                # A parameter the hand-written problem does not have
+                # (advection_reaction's Transport.dx) has no counterpart;
+                # transport conserves mass, so its gradient is roundoff.
+                k1 === nothing && (@test abs(p̄[k]) < 1.0e-12; continue)
+                @test isapprox(p̄[k], p̄1[k1]; rtol, atol = 1.0e-12 * maximum(abs, p̄1))
             end
             for chk in c1["checks"]
                 chk["check"] in ("dot_product", "fd_gradient", "replay") || continue
