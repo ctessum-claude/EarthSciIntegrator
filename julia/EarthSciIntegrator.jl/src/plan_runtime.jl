@@ -284,6 +284,56 @@ function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx)
 end
 
 """
+    HvpProduct
+
+A second-order product document (spec/plan.md §6.6, M4; esm-jacobian-spec
+§9.4) bound to its own layout of `n` DOFs: `src[j]` is the slot DOF of model
+DOF `j`; `mu[i][j]` and `w[i][j]` the DOFs of stage pair `i`'s inputs for
+model DOF `j` (0 for none; on a time pair `w[i]` has the one DOF of `t`'s
+weight); `out` the `(index, output DOF)` of each output: a model DOF for a
+`["…", "states"]` pair, a parameter index for `["…", "parameters"]`.
+"""
+struct HvpProduct
+    doc::Any
+    n::Int
+    src::Vector{Int}
+    mu::Vector{Vector{Int}}
+    w::Vector{Vector{Int}}
+    out::Vector{Tuple{Int, Int}}
+    fs::EpochSetRef
+end
+
+"""
+Adds `∇ Σᵢ μᵢᵀ J wᵢ` (or, on a time pair, `∇ Σᵢ wᵢ μᵢᵀ f_t`) to `out` at the
+model state `x`: `pairs` are `(μᵢ, wᵢ)`, model-sized (a time pair's `wᵢ` a
+number), at most the document's stage count; the remaining stages are zero.
+"""
+function hvp!(H::HvpProduct, out, x, p, t, pairs, fs = nothing)
+    length(pairs) <= length(H.mu) ||
+        throw(UnsupportedError("a second-order product of $(length(H.mu)) stages called with $(length(pairs)) pairs"))
+    U = zeros(H.n)
+    U[H.src] = x
+    for (i, (m, w)) in enumerate(pairs)
+        for j in eachindex(m)
+            H.mu[i][j] > 0 && (U[H.mu[i][j]] = m[j])
+        end
+        if w isa Number
+            U[only(H.w[i])] = w
+        else
+            for j in eachindex(w)
+                H.w[i][j] > 0 && (U[H.w[i][j]] = w[j])
+            end
+        end
+    end
+    evaluate(H.doc, U, p, t, fs) do du
+        for (k, o) in H.out
+            out[k] += du[H.doc.perm[o]]
+        end
+    end
+    return out
+end
+
+"""
     BandCache
 
 The values of a planned operator's band points at the last linearization
@@ -347,6 +397,9 @@ struct PlannedOperator{R <: PlanDocument, J <: PlanDocument} <: AbstractOperator
     # plan gives one, and its document's set of the epoch it last evaluated in.
     vjp::Union{Nothing, ParamProduct}
     vjp_fs::EpochSetRef
+    # The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
+    # `ft_vjp_p`; spec/plan.md §6.6, M4), those the plan gives.
+    hvp::Dict{String, HvpProduct}
 end
 
 forcing_boundary(op::PlannedOperator, t) = op.forcing !== nothing && is_epoch_start(op.forcing, t)
@@ -385,6 +438,7 @@ ft_refused_on_rosenbrock(op::PlannedOperator) = op.time === nothing
 provides(op::PlannedOperator, call::Symbol) =
     call === :ft ? (!op.depends_on_t || op.time !== nothing) :
     call === :vjp_p ? op.vjp !== nothing :
+    call in (:hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? haskey(op.hvp, String(call)) :
     invoke(provides, Tuple{AbstractOperator, Symbol}, op, call)
 
 function ft!(op::PlannedOperator, out, u, p, t)
@@ -411,6 +465,17 @@ function vjp_p!(op::PlannedOperator, out, u, p, t, w)
     fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, P.doc.prog, t, op.vjp_fs)
     return product!(P, out, u, p, t, w, fs)
 end
+
+function _hvp!(op::PlannedOperator, kind, out, u, p, t, pairs)
+    H = get(op.hvp, kind, nothing)
+    H === nothing && throw(UnsupportedError("operator $(op.name): the plan gives it no $kind product (spec/plan.md §6.6)"))
+    fs = op.forcing === nothing ? nothing : forcing_set_for(op.forcing, H.doc.prog, t, H.fs)
+    return hvp!(H, out, u, p, t, pairs, fs)
+end
+hess_u!(op::PlannedOperator, out, u, p, t, μ) = _hvp!(op, "hess_u", out, u, p, t, μ)
+hess_p!(op::PlannedOperator, out, u, p, t, μ) = _hvp!(op, "hess_p", out, u, p, t, μ)
+ft_vjp_u!(op::PlannedOperator, out, u, p, t, ν) = _hvp!(op, "ft_vjp_u", out, u, p, t, [(ν, 1.0)])
+ft_vjp_p!(op::PlannedOperator, out, u, p, t, ν) = _hvp!(op, "ft_vjp_p", out, u, p, t, [(ν, 1.0)])
 
 function rhs!(op::PlannedOperator, out, u, p, t)
     d = op.rhs
@@ -519,7 +584,8 @@ writes(o::LeafOperator, N) = o.writes
 reads(o::LeafOperator, N) = reads(o.op, N)
 ft_refused_on_rosenbrock(o::LeafOperator) = ft_refused_on_rosenbrock(o.op)
 provides(o::LeafOperator, call::Symbol) =
-    call in (:ft, :vjp_p) ? provides(o.op, call) : invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
+    call in (:ft, :vjp_p, :hess_u, :hess_p, :ft_vjp_u, :ft_vjp_p) ? provides(o.op, call) :
+    invoke(provides, Tuple{AbstractOperator, Symbol}, o, call)
 
 """
 `op` bound to a leaf invocation that starts from the model state `u`
@@ -620,6 +686,38 @@ function vjp_p!(o::LeafOperator, out, x, p, t, w)
         wm = zeros(length(u))
         place!(wm, o.leaf.dofs, w)
         vjp_p!(o.op, out, u, p, t, wm)
+    end
+end
+
+"""A leaf-sized vector `v` spread to the model state, zero at the states the leaf does not advance."""
+function _spread_leaf(o::LeafOperator, v, N)
+    vm = zeros(N)
+    place!(vm, o.leaf.dofs, v)
+    return vm
+end
+_spread_pairs(o::LeafOperator, μ, N) = [(_spread_leaf(o, m, N), w isa Number ? w : _spread_leaf(o, w, N)) for (m, w) in μ]
+
+# The second-order calls of a leaf's operator: the leaf's vectors spread to
+# the model state; a u-shaped output is read at the leaf's DOFs.
+for (call, kind, ushaped, time) in (
+        (:hess_u!, "hess_u", true, false), (:hess_p!, "hess_p", false, false),
+        (:ft_vjp_u!, "ft_vjp_u", true, true), (:ft_vjp_p!, "ft_vjp_p", false, true),
+    )
+    @eval function $call(o::LeafOperator, out, x, p, t, μ)
+        return with_full_state(o, x) do u
+            N = length(u)
+            pairs = $time ? [(_spread_leaf(o, μ, N), 1.0)] : _spread_pairs(o, μ, N)
+            if $ushaped
+                om = zeros(N)
+                _hvp!(o.op, $kind, om, u, p, t, pairs)
+                @inbounds for (i, d) in enumerate(o.leaf.dofs)
+                    out[i] += om[d]
+                end
+                out
+            else
+                _hvp!(o.op, $kind, out, u, p, t, pairs)
+            end
+        end
     end
 end
 
@@ -822,7 +920,10 @@ function plan_problem(
         # §6.6 (M4): a right-hand-side operator's parameter product.
         entry = plan["operators"][n]
         vj = first_kind(n) == "rhs" && haskey(entry, "vjp") ? param_product(n, "vjp", entry, L, pnames, doc) : nothing
-        op = planned_operator(n, entry, L, r, j, tdoc, vj)
+        hv = Dict{String, HvpProduct}(
+            k => hvp_product(n, k, entry, L, pnames, doc) for k in ("hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p") if haskey(entry, k)
+        )
+        op = planned_operator(n, entry, L, r, j, tdoc, vj, hv)
         haskey(plan["operators"][n], "forcing") && (op = _with_forcing(op, F))
         push!(ops, n => op)
     end
@@ -1007,10 +1108,58 @@ function param_product(name, kind, entry, Ls::DofLayout, pnames, doc)
     return ParamProduct(d, length(Lv.names), src, lam, out)
 end
 
+"""
+The [`HvpProduct`](@ref) of operator `name`'s second-order product document
+`kind` (spec/plan.md §6.6, M4), by the plan entry's input and output names.
+"""
+function hvp_product(name, kind, entry, L::DofLayout, pnames, doc)
+    d = doc(name, kind)
+    Lv = canonical_layout(d)
+    d = bind_document(d, Lv, pnames, name)
+    bad(msg) = throw(ConfigError("operator '$name': derived/$name.$kind.esm $msg"))
+    function var(v)
+        xs = [x for x in keys(Lv.offset) if x == v || endswith(x, "." * v)]
+        length(xs) == 1 || bad("declares $(length(xs)) variables named $v")
+        return only(xs)
+    end
+    src = Int[get(() -> bad("does not declare state element $n"), Dict(n => i for (i, n) in enumerate(Lv.names)), n) for n in L.names]
+    function inputs(m)
+        idx = zeros(Int, length(L.names))
+        for (s, v) in m
+            x = var(String(v))
+            if s == "t"
+                return [Lv.offset[x] + 1]
+            end
+            haskey(L.offset, s) || bad("has an input for $s, which is not a state")
+            for e in 1:prod(L.extents[s]; init = 1)
+                idx[L.offset[s] + e] = Lv.offset[x] + e
+            end
+        end
+        return idx
+    end
+    io = entry[kind]
+    mu = [inputs(m) for m in io["mu"]]
+    w = [inputs(m) for m in io["w"]]
+    out = Tuple{Int, Int}[]
+    for (c, v) in io["hvp"]
+        x = var(String(v))
+        if haskey(L.offset, c)
+            for e in 1:prod(L.extents[c]; init = 1)
+                push!(out, (L.offset[c] + e, Lv.offset[x] + e))
+            end
+        else
+            k = findfirst(==(String(c)), pnames)
+            # An array parameter is a constant of a planned run (M4).
+            k === nothing || push!(out, (k, Lv.offset[x] + 1))
+        end
+    end
+    return HvpProduct(d, length(Lv.names), src, mu, w, out, EpochSetRef())
+end
+
 _with_forcing(op::PlannedOperator, F) = PlannedOperator(
     op.name, op.writes, op.structure, op.depends_on_t, op.linear_in_u, op.rhs, op.jac, op.points, op.cache,
     op.layout, op.blockable, F, EpochSetRef(), EpochSetRef(), op.bandpts, op.time, op.time_points, op.time_rows, EpochSetRef(),
-    op.vjp, EpochSetRef()
+    op.vjp, EpochSetRef(), op.hvp
 )
 
 """
@@ -1044,7 +1193,7 @@ end
 bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]) == reinterpret(UInt64, b[i]), eachindex(a))
 
 """The [`PlannedOperator`](@ref) of plan entry `entry` (spec/plan.md §3) on its built documents (`time` its time-derivative document, or `nothing`)."""
-function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, vjp = nothing)
+function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDocument, time = nothing, vjp = nothing, hvp = Dict{String, HvpProduct}())
     st = entry["structure"]
     bands = BandEntry[BandEntry(b) for b in st["bands"]]
     w = state_dofs(L, String.(entry["writes"]))
@@ -1083,7 +1232,7 @@ function planned_operator(name, entry, L::DofLayout, r::PlanDocument, j::PlanDoc
     return PlannedOperator(
         String(name), w, planned_structure(entry, L), Bool(st["depends_on_t"]), Bool(st["linear_in_u"]), r, j, points,
         BandCache(), L, _blockable(entry), nothing, EpochSetRef(), EpochSetRef(),
-        bandpts, time, tpoints, trows, EpochSetRef(), vjp, EpochSetRef()
+        bandpts, time, tpoints, trows, EpochSetRef(), vjp, EpochSetRef(), hvp
     )
 end
 

@@ -1067,6 +1067,53 @@ wrt_names_parameters(config) = haskey(config, "adjoint") &&
     any(w -> startswith(String(w), "params:") || startswith(String(w), "fields:"), config["adjoint"]["wrt"])
 
 """
+    second_order_documents!(b, ctx, op, stages, timed)
+
+The second-order products of a right-hand-side operator that a Rosenbrock
+leaf advances, when the run config has `adjoint` (§6.6, M4; spec/adjoint.md
+§4.2): EarthSciASTDiff's `hvp` product documents (esm-jacobian-spec §9.4) of
+its right-hand-side document, added to its parameter products:
+- `hess_u`, pair `["states", "states"]` with `stages` stage pairs, unless the
+  operator is linear in u (its `hess_u` is zero);
+- `hess_p`, pair `["states", "parameters"]`, when `adjoint.wrt` names a
+  parameter;
+- `ft_vjp_u` and (when `wrt` names a parameter) `ft_vjp_p`, pairs
+  `["time", "states"]` and `["time", "parameters"]` with one stage, when the
+  operator has a time-derivative document (`timed`).
+Each entry's io: `mu` and `w`, one object per stage pair (each state, or `t`,
+to its input), and `hvp`, each column of the second axis to its output.
+"""
+function second_order_documents!(b, ctx, op, stages::Int, timed::Bool)
+    haskey(ctx.config, "adjoint") || return nothing
+    docs, ios = haskey(b.products, op.name) ? b.products[op.name] : (Tuple{String, Any}[], Dict{String, Any}())
+    src = artifacts!(b, ctx, op).rhs
+    wp = wrt_names_parameters(ctx.config)
+    want = Tuple{String, Tuple{Symbol, Symbol}, Int}[]
+    op.structure["linear_in_u"] || push!(want, ("hess_u", (:states, :states), stages))
+    wp && push!(want, ("hess_p", (:states, :parameters), stages))
+    if timed
+        push!(want, ("ft_vjp_u", (:time, :states), 1))
+        wp && push!(want, ("ft_vjp_p", (:time, :parameters), 1))
+    end
+    sd(x) = Dict{String, Any}(String(k) => String(v) for (k, v) in x)
+    for (kind, wrt, n) in want
+        any(d -> first(d) == kind, docs) && continue
+        doc, io = try
+            EarthSciASTDiff.hvp_document(src.flat; stages = n, wrt, data_sources = src.file.data_sources)
+        catch e
+            e isa PlannerRefusal && rethrow()
+            refuse("band_model_failed", "/model", "EarthSciASTDiff refused operator $(op.name)'s $kind product: " * sprint(showerror, e))
+        end
+        drop_ic!(doc["models"])
+        default_states!(doc["models"])
+        push!(docs, (kind, DerivedDocument(doc)))
+        ios[kind] = Dict{String, Any}("mu" => Any[sd(m) for m in io.mu], "w" => Any[sd(w) for w in io.w], "hvp" => sd(io.hvp))
+    end
+    isempty(docs) || (b.products[op.name] = (docs, ios))
+    return nothing
+end
+
+"""
     product_documents!(b, ctx, op) -> (Vector{(kind, DerivedDocument)}, io)
 
 An operator's parameter products (§6.6). An algebraic operator's, when the

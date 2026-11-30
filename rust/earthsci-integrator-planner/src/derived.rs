@@ -672,6 +672,67 @@ pub fn parameter_product(sv: &SysView) -> Result<(Value, Value)> {
     Ok((doc, json!({"lam": map(&io.lam), "vjp": map(&io.vjp)})))
 }
 
+/// §6.6 (M4): EarthSciASTDiff's second-order product document (`hvp`,
+/// esm-jacobian-spec §9.4) of the right-hand-side document `doc` for the
+/// axis pair `wrt` with `stages` stage pairs, written as the Jacobian
+/// document is (no `ic` equations, every state a `default`), and its inputs
+/// and outputs for the plan entry (`mu`, `w`, `hvp`).
+pub fn hvp_product(
+    doc: &Value,
+    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
+    stages: usize,
+) -> std::result::Result<(Value, Value), String> {
+    let view = crate::astdiff::FlatView::of_document(doc.clone())?;
+    let sv = view.sysview().map_err(|e| e.0)?;
+    // The second-order bands must name the flattened view's variables, as
+    // Julia's `hvp_document(flat)` does. EarthSciASTDiff 0.8.0's Rust
+    // binding computes them only from a document's one model, unflattened
+    // (`jacobian_bands2`), whose local names the view's `hvp_document`
+    // does not declare: every contraction would come out zero. Its
+    // `jacobian_bands2_view` (fork branch rust-bands2-view, unreleased)
+    // closes the gap; until it is released this planner refuses.
+    let _ = (&sv, wrt, stages);
+    Err(
+        "the second-order products need EarthSciASTDiff's Rust jacobian_bands2_view \
+         (not in 0.8.0; EarthSciASTDiff branch rust-bands2-view)"
+            .into(),
+    )
+}
+
+#[allow(dead_code)]
+fn hvp_product_view(
+    sv: &earthsci_astdiff::SysView,
+    entries: &[earthsci_astdiff::JacEntry2],
+    wrt: (earthsci_astdiff::Wrt, earthsci_astdiff::Wrt),
+    stages: usize,
+) -> std::result::Result<(Value, Value), String> {
+    let (mut out, io) = earthsci_astdiff::hvp_document(
+        sv,
+        entries,
+        wrt,
+        stages,
+        earthsci_astdiff::HvpForm::Contract,
+        &earthsci_astdiff::ProductOptions::default(),
+    )
+    .map_err(|e| e.0)?;
+    let Some(Value::Object(models)) = out.get_mut("models") else {
+        return Err("hvp_document wrote no models".into());
+    };
+    models.values_mut().for_each(drop_ic);
+    default_states(models).map_err(|e| e.to_string())?;
+    let map = |m: &earthsci_astdiff::IoMap| -> Value {
+        Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+    };
+    Ok((
+        out,
+        json!({
+            "mu": io.mu.iter().map(map).collect::<Vec<_>>(),
+            "w": io.w.iter().map(map).collect::<Vec<_>>(),
+            "hvp": map(&io.hvp),
+        }),
+    ))
+}
+
 /// Gives every state of `models` without a `default` the `default` `1.0`
 /// (§6.2 item 4). With its `ic` equations dropped, such a state (one only
 /// an `ic` equation or `field_ics` entry starts) has no starting value,
