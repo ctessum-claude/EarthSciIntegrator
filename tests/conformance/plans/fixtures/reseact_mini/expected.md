@@ -45,3 +45,11 @@ As `coupled`, with `alg` `Rosenbrock23`.
 - **`dt_scope`**: `"global"`, as for `coupled`.
 - **Partition**: `shards` `{}`; no `lanes` and no `reshard` key.
 - **Derived documents** (§6.7, D102): besides the four `rhs` and `jacobian` documents, `derived/chemistry.time_derivative.esm`, the same document as in `cell`: §6.7 asks for one for every operator that depends on $t$ and that a `leaf` or `coupled` node advances with a Rosenbrock method. The chemistry's `structure` gains `time_bands`.
+
+## adjoint_params
+
+The chemistry leaf `chem` gives `TRBDF2`, `jacobian` `symbolic`, `control.dt_scope` `"global"`; the run config has `adjoint` with functional the mean of `Mini.O3` at the final time and `wrt` `["u0", "params:*"]` (M4).
+
+- **Derived documents** (§6.6): besides the four `rhs` and `jacobian` documents, `derived/chemistry.vjp.esm` and `derived/transport.vjp.esm`, kind `vjp`: EarthSciASTDiff's `vjp` product on the parameters axis of each operator's right-hand-side document, model `VjpEval`, one cotangent input per state (`_lam_Mini_NO`, `_lam_Mini_NO2`, `_lam_Mini_O3`) and one output per parameter the document declares, `_vjp_<name>` (a parameter the operator does not read has an output that is zero).
+- **Operators.** Each entry gains `vjp`: `lam` maps each state to its input, `vjp` each parameter to its output: `Mini.dtrec`, `Mini.dx`, `Mini.e0`, `Mini.j0`, `Mini.k0`, `Mini.kmix`, `Mini.omega`, `Mini.u`, `Mini.vd`. The chemistry reads the data-fed `Mini.TS` (declared with its `update`, §6.3), so it is not a column of its product; the transport's right-hand-side document declares `Mini.TS` as a plain array parameter at its default (the transport reads no data), so its product has an output `_vjp_Mini_TS`, which is zero and which a runtime does not accumulate (an array parameter, and a data-fed one).
+- **`checkpoint_schedule`** `{"kind": "all", "macro_steps": 0}` (§7.6).

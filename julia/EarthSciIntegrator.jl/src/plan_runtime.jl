@@ -56,11 +56,21 @@ struct PlanDocument{P, W}
     u0::Vector{Float64}
     pool::Vector{DocWorkspace{W}}
     lock::ReentrantLock
+    # The problem's own right-hand side `f!(du, u, p, t)` (EarthSciAST's
+    # native compiled function, generic over the element type), its
+    # parameter names in its `p` order, and each one's index in the model's
+    # parameters (`fpidx`, bound with `perm`): the evaluation of dual numbers
+    # for forward sensitivities (spec/adjoint.md §2.3, D36), which the
+    # program does not take.
+    f!::Any
+    prob::Any
+    fpnames::Vector{Symbol}
+    fpidx::Vector{Int}
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm` or `pidx`."""
-_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock)
+_with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, fpidx = d.fpidx) =
+    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock, d.f!, d.prob, d.fpnames, fpidx)
 
 """
 The slot of every state element of program `prog` in its `u`, from its state
@@ -127,8 +137,9 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
     length(prob.var_map) == nslots ||
         throw(ConfigError("operator '$opname': $(basename(path)): the problem names $(length(prob.var_map)) of the program's $nslots states"))
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)))
+    fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock()
+        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock(), prob.f!, prob, fpnames, Int[]
     )
 end
 
@@ -145,7 +156,12 @@ function bind_document(d::PlanDocument, L::DofLayout, pnames::Vector{String}, op
             throw(ConfigError("operator '$opname': $(basename(d.path)) has parameter $(s.name), which the model does not declare"))
             for s in EarthSciAST.parameters(d.prog)
     ]
-    return _with(d; perm, pidx)
+    fpidx = Int[
+        haskey(pindex, String(s)) ? pindex[String(s)] :
+            throw(ConfigError("operator '$opname': $(basename(d.path))'s problem has parameter $s, which the model does not declare"))
+            for s in d.fpnames
+    ]
+    return _with(d; perm, pidx, fpidx)
 end
 
 function _acquire(d::PlanDocument{P, W}) where {P, W}
@@ -177,6 +193,7 @@ data), then call `f(du)` on the program's output in its own slot order, and
 return what `f` returns.
 """
 function evaluate(f, d::PlanDocument, u, p, t, fs = nothing)
+    (eltype(u) <: Float64 && eltype(p) <: Float64) || return evaluate_generic(f, d, u, p, t, fs)
     _check_f64(u, p)
     w = _acquire(d)
     try
@@ -210,6 +227,46 @@ struct ParamProduct
     src::Vector{Int}
     lam::Vector{Int}
     out::Vector{Tuple{Int, Int}}
+end
+
+"""
+    evaluate_generic(f, d, u, p, t, fs)
+
+[`evaluate`](@ref) with states or parameters of another element type (dual
+numbers, for forward sensitivities; spec/adjoint.md §2.3, D36), through the
+document's problem function, EarthSciAST's native `f!`, which is generic over
+the element type where the program is not. Every slot but the canonical
+states is zero, as in `evaluate`. For a document that reads data, the
+forcing set `fs` is written into the problem's live forcing buffers (which
+its `f!` reads) before the call, under the document's lock: the problem is
+shared, so these calls are serialized.
+"""
+function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
+    fs === nothing && return _evaluate_generic(f, d, u, p, t)
+    return lock(d.lock) do
+        bufs = d.prob.param_buffers
+        for (s, b) in zip(fs.slots, fs.bufs)
+            haskey(bufs, s.name) || throw(
+                UnsupportedError("$(basename(d.path)): its problem has no live forcing buffer $(s.name) for dual numbers")
+            )
+            copyto!(vec(bufs[s.name]), b)
+        end
+        EarthSciAST.notify_forcing_refresh!(d.prob)
+        d.prob.dm.materialize!()
+        _evaluate_generic(f, d, u, p, t)
+    end
+end
+
+function _evaluate_generic(f, d::PlanDocument, u, p, t)
+    T = promote_type(eltype(u), eltype(p), Float64)
+    U = zeros(T, d.nslots)
+    @inbounds for i in eachindex(d.perm)
+        U[d.perm[i]] = u[i]
+    end
+    P = NamedTuple{Tuple(d.fpnames)}(Tuple(T(p[k]) for k in d.fpidx))
+    du = zeros(T, d.nslots)
+    d.f!(du, U, P, t)
+    return f(du)
 end
 
 """
@@ -360,6 +417,13 @@ end
 the calls at the point it last saw reuse it.
 """
 function with_band_values(f, op::PlannedOperator, u, p, t)
+    if !(eltype(u) <: Float64 && eltype(p) <: Float64)
+        # Dual numbers (forward sensitivities): not cached.
+        vals = evaluate(op.jac, u, p, t, op_forcing(op, t, true)) do du
+            [du[s] for (s, _, _) in op.points]
+        end
+        return f(vals)
+    end
     _check_f64(u, p)
     c, tt = op.cache, Float64(t)
     fkey = op_forcing_key(op, tt)
@@ -421,13 +485,13 @@ the number of the leaf's state variables. `background` is the model state of
 the invocation it is bound to ([`with_background`](@ref)). `pool` holds the
 model-sized buffers of concurrent calls, shared by every invocation's binding.
 """
-struct LeafOperator{O <: PlannedOperator} <: AbstractOperator
+struct LeafOperator{O <: PlannedOperator, B <: AbstractVector} <: AbstractOperator
     op::O
     leaf::LeafState
     writes::Vector{Int}
     points::Vector{NTuple{3, Int}}
     structure::Structure
-    background::Vector{Float64}
+    background::B
     pool::Vector{Vector{Float64}}
     lock::ReentrantLock
 end
@@ -450,14 +514,20 @@ the leaf's `with_background` copies `u` once for all of its operators). The
 buffer pool is kept.
 """
 function with_background(o::LeafOperator, u)
-    eltype(u) === Float64 ||
-        throw(UnsupportedError("operator $(o.op.name): replaying a leaf of planned operators with dual numbers is not implemented"))
     return LeafOperator(o.op, o.leaf, o.writes, o.points, o.structure, u, o.pool, o.lock)
 end
 
 """`f(full)`, with `full` the model state: the leaf's `x` at its DOFs, the background elsewhere."""
 function with_full_state(f, o::LeafOperator, x)
-    _check_f64(x, o.background)
+    if !(eltype(x) <: Float64 && eltype(o.background) <: Float64)
+        # Dual numbers (forward sensitivities). A method that works on primal
+        # values (Newton, W) passes a primal `x` during a replay with dual
+        # numbers; the constants are then taken at their primal values too.
+        bg = eltype(o.background) <: ForwardDiff.Dual && !(eltype(x) <: ForwardDiff.Dual) ?
+            map(primal, o.background) : o.background
+        full = similar(bg, promote_type(eltype(bg), eltype(x)))
+        return f(place!(copyto!(full, bg), o.leaf.dofs, x))
+    end
     full = lock(() -> isempty(o.pool) ? nothing : pop!(o.pool), o.lock)
     full === nothing && (full = similar(o.background))
     try

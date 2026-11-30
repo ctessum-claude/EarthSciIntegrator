@@ -33,7 +33,8 @@ Every choice in this chapter that can change a byte of the output is stated exac
 | A Rosenbrock leaf on an operator that depends on $t$: refused at M2 (D94); planned from M3, with the operator's time-derivative document (§6.7, D102) | planned | — |
 | Derived kinds `residual` (§6.4), `frozen_residual` and `frozen_jacobian` (§6.5), from M4b | emitted | — |
 | Derived kinds `vjp` and `frozen_vjp` of an algebraic operator (§6.6), when the run config has `adjoint` (D127) | emitted | — |
-| Derived kind `vjp` of a right-hand-side operator, and `second_order`, `param_jacobian`, `forcing_jacobian` (U7–U9, M4); `map`, `limit`, `condition` (U6, M4b) | not emitted | — |
+| Derived kind `vjp` of a right-hand-side operator (§6.6), when the run config's `adjoint.wrt` names a parameter (M4) | emitted | — |
+| Derived kinds `second_order`, `param_jacobian`, `forcing_jacobian` (U7–U9, M4); `map`, `limit`, `condition` (U6, M4b) | not emitted | — |
 | `column_block` structure (U9) | not emitted | — |
 
 A run config whose `adjoint` key is present is planned; its checkpoint schedule is a placeholder (§7.6) and no adjoint artifact is derived.
@@ -476,7 +477,7 @@ A solving node that names observeds gives its algebraic operator more documents 
 
 The frozen documents' states are the model's states and the `FrozenEval.frozen_m` states, in the canonical order of §4 over that larger set; a runtime maps the model's state into it by name. It evaluates the frozen residual document at the iterate, sets the frozen states of the frozen Jacobian document from it, and reads that document's bands (spec/methods.md §15.5). A frozen observed that the residual does not read is `name_wrong_kind` at its key (rule 2): freezing it would change nothing. A `rel_change` observed need only be an observed, whatever the residual reads.
 
-### 6.6 The parameter products `<operator>.vjp.esm` and `<operator>.frozen_vjp.esm` (D127)
+### 6.6 The parameter products `<operator>.vjp.esm` and `<operator>.frozen_vjp.esm` (D127, M4)
 
 When the run config has `adjoint`, every algebraic operator gets the products the adjoint of its solve needs (spec/adjoint.md §4.6, §5.10), as EarthSciASTDiff writes them (esm-jacobian-spec §9.3):
 
@@ -484,6 +485,8 @@ When the run config has `adjoint`, every algebraic operator gets the products th
 - **`<operator>.frozen_vjp.esm`**, when a bound of one of the operator's unknowns references a state-free observed (D125), is the same product of the frozen residual document (§6.5). Its cotangent input for `FrozenEval.frozen_m` weights $O_m$, so its outputs hold $\sum_m (\partial O_m/\partial p)^\top \lambda_m$. A scale's observed needs no product: a scale gets no cotangent (spec/adjoint.md §4.6).
 
 The plan entry names each document's inputs and outputs, since EarthSciASTDiff makes the names fresh against the document: `vjp` (and `frozen_vjp`) is an object with `lam`, each state of the source document to its input variable, and `vjp`, each parameter to its output variable, as EarthSciASTDiff's `io` gives them. A runtime writes the inputs into the evaluator's state slots beside the source's states and reads the outputs from the derivative slots by name. Without `adjoint` neither document is emitted and the entry has neither key, so a plan for a forward run is unchanged.
+
+**Right-hand-side operators (M4).** When the run config's `adjoint.wrt` has an entry with the prefix `params:` or `fields:`, every right-hand-side operator also gets **`<operator>.vjp.esm`**: EarthSciASTDiff's `vjp` product document on the `parameters` axis of its right-hand-side document (§6.1), written as above (no `ic` equations, every state a `default`; data-fed parameters declared as in §6.3, so they are not columns). Evaluated with the inputs set to $w$, its outputs hold $f_p^	op w$, the operator's `vjp_p` (spec/operator-interface.md §8.3). The plan entry gains `vjp` as above. A run config whose `adjoint.wrt` is `u0` alone gets no such document, so its plan is unchanged.
 
 ### 6.7 The time-derivative document `<operator>.time_derivative.esm` (M3; D102)
 

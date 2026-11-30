@@ -1115,6 +1115,12 @@ impl Planned {
         out.insert("terms".into(), self.terms_json(op));
         out.insert("structure".into(), self.structures[name].to_json());
         out.insert("stiffness".into(), self.stiffness[name].to_json());
+        // §6.6 (M4): a right-hand-side operator's parameter product.
+        if let Some(ios) = self.products.get(name) {
+            for (k, io) in ios {
+                out.insert(k.clone(), io.clone());
+            }
+        }
         Value::Object(out)
     }
 
