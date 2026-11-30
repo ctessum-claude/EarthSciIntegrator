@@ -33,9 +33,9 @@ pub fn wrt_names_parameters(rc: &RunConfig) -> bool {
     rc.at("/adjoint/wrt")
         .and_then(Value::as_array)
         .is_some_and(|ws| {
-            ws.iter().filter_map(Value::as_str).any(|w| {
-                w.starts_with("params:") || w.starts_with("fields:")
-            })
+            ws.iter()
+                .filter_map(Value::as_str)
+                .any(|w| w.starts_with("params:") || w.starts_with("fields:"))
         })
 }
 
@@ -841,9 +841,9 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             }
             let view = astdiff::FlatView::of_document(doc.clone())
                 .map_err(|m| internal(format!("operator {name}: {m}")))?;
-            let sv = view
-                .sysview()
-                .map_err(|e| internal(format!("operator {name}: {}", astdiff::astdiff_message(e))))?;
+            let sv = view.sysview().map_err(|e| {
+                internal(format!("operator {name}: {}", astdiff::astdiff_message(e)))
+            })?;
             let (d, io) = derived::parameter_product(&sv)?;
             frozen_docs
                 .entry(name.clone())

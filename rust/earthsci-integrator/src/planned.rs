@@ -973,7 +973,16 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         // §6.6 (M4): a right-hand-side operator's parameter product.
         let vjp = match docs.get(&(name.clone(), "vjp".to_string())) {
             Some(path) => Some(crate::algebraic::Product(Arc::new(PlannedProduct::load(
-                dir, tspan, name, &entry["vjp"], &m.dofs, None, &m.params, &forcing, &timeline, path,
+                dir,
+                tspan,
+                name,
+                &entry["vjp"],
+                &m.dofs,
+                None,
+                &m.params,
+                &forcing,
+                &timeline,
+                path,
             )?))),
             None => None,
         };

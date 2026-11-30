@@ -66,11 +66,14 @@ struct PlanDocument{P, W}
     prob::Any
     fpnames::Vector{Symbol}
     fpidx::Vector{Int}
+    # For a document that reads data: its problem built again with a live
+    # buffer per forcing slot (`param_arrays`), on the first dual evaluation.
+    dataprob::Base.RefValue{Any}
 end
 
 """`d` with another `path` (the plan directory's own, for a document a cache built for another plan), `perm` or `pidx`."""
 _with(d::PlanDocument; path = d.path, perm = d.perm, pidx = d.pidx, fpidx = d.fpidx) =
-    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock, d.f!, d.prob, d.fpnames, fpidx)
+    PlanDocument(String(path), d.prog, d.nslots, perm, pidx, d.slots, d.u0, d.pool, d.lock, d.f!, d.prob, d.fpnames, fpidx, d.dataprob)
 
 """
 The slot of every state element of program `prog` in its `u`, from its state
@@ -139,7 +142,7 @@ function build_plan_document(path::AbstractString, opname::AbstractString, tspan
     w = DocWorkspace(prog, nslots, length(EarthSciAST.parameters(prog)))
     fpnames = prob.p isa NamedTuple ? collect(Symbol, keys(prob.p)) : Symbol[]
     return PlanDocument(
-        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock(), prob.f!, prob, fpnames, Int[]
+        String(path), prog, nslots, Int[], Int[], slots, Float64.(u0), [w], ReentrantLock(), prob.f!, prob, fpnames, Int[], Ref{Any}(nothing)
     )
 end
 
@@ -242,30 +245,41 @@ its `f!` reads) before the call, under the document's lock: the problem is
 shared, so these calls are serialized.
 """
 function evaluate_generic(f, d::PlanDocument, u, p, t, fs = nothing)
-    fs === nothing && return _evaluate_generic(f, d, u, p, t)
+    fs === nothing && return _evaluate_generic(f, d, u, p, t, d.f!, d.fpnames, d.fpidx)
     return lock(d.lock) do
-        bufs = d.prob.param_buffers
+        if d.dataprob[] === nothing
+            flat = EarthSciAST.flatten(EarthSciAST.load_path(d.path))
+            arrays = Dict{String, Any}(s.name => zeros(Float64, Tuple(s.shape)) for s in EarthSciAST.forcing_slots(d.prog))
+            prob = EarthSciAST.esm_problem(flat, d.prob.tspan; compiler = :native, param_arrays = arrays)
+            Dict(String(k) => Int(v) for (k, v) in prob.var_map) == Dict(String(k) => Int(v) for (k, v) in d.prob.var_map) ||
+                error("$(basename(d.path)): its build with live forcing buffers lays out the states differently")
+            at = Dict(zip(d.fpnames, d.fpidx))
+            names = collect(Symbol, keys(prob.p))
+            d.dataprob[] = (prob, names, Int[at[n] for n in names])
+        end
+        prob, names, idx = d.dataprob[]
+        bufs = prob.param_buffers
         for (s, b) in zip(fs.slots, fs.bufs)
             haskey(bufs, s.name) || throw(
                 UnsupportedError("$(basename(d.path)): its problem has no live forcing buffer $(s.name) for dual numbers")
             )
             copyto!(vec(bufs[s.name]), b)
         end
-        EarthSciAST.notify_forcing_refresh!(d.prob)
-        d.prob.dm.materialize!()
-        _evaluate_generic(f, d, u, p, t)
+        EarthSciAST.notify_forcing_refresh!(prob)
+        prob.dm.materialize!()
+        _evaluate_generic(f, d, u, p, t, prob.f!, names, idx)
     end
 end
 
-function _evaluate_generic(f, d::PlanDocument, u, p, t)
+function _evaluate_generic(f, d::PlanDocument, u, p, t, fun!, fpnames, fpidx)
     T = promote_type(eltype(u), eltype(p), Float64)
     U = zeros(T, d.nslots)
     @inbounds for i in eachindex(d.perm)
         U[d.perm[i]] = u[i]
     end
-    P = NamedTuple{Tuple(d.fpnames)}(Tuple(T(p[k]) for k in d.fpidx))
+    P = NamedTuple{Tuple(fpnames)}(Tuple(T(p[k]) for k in fpidx))
     du = zeros(T, d.nslots)
-    d.f!(du, U, P, t)
+    fun!(du, U, P, t)
     return f(du)
 end
 

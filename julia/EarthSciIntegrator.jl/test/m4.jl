@@ -70,3 +70,50 @@ end
         end
     end
 end
+
+# reseact_mini (spec/toy-problems.md §5.1): the planner fixture
+# reseact_mini/adjoint_params over [79200, 84600] s, a data-fed TRBDF2
+# chemistry leaf after an SSPRK43 transport leaf. The exact dot product
+# (dual numbers through documents that read data), bitwise replay, and
+# frozen-tape central differences with respect to u0 and the parameters
+# whose frozen-tape map is smooth (see below).
+@testset "M4: reseact_mini parameter gradient" begin
+    fx = joinpath(PFIX, "reseact_mini")
+    rc = JSON.parsefile(joinpath(fx, "adjoint_params.run.json"))
+    rc["model"] = normpath(joinpath(fx, rc["model"]))
+    dir = mktempdir()
+    cfg = joinpath(dir, "adjoint_params.run.json")
+    write(cfg, JSON.json(rc))
+    pd = joinpath(dir, "plan")
+    write_plan(plan(cfg; tspan = [79200.0, 84600.0]), pd)
+    pp = plan_problem(pd)
+    # Not `Mini.dtrec`: the record interval sets where the blend weight
+    # frac(t/dtrec) returns to 0, and moving that point off the fixed forcing
+    # epoch boundary puts a jump in the frozen-tape map. Not `Mini.omega`:
+    # the adjoint of an implicit step is exact only up to the forward Newton
+    # tolerance (spec/adjoint.md §7.2), and the photolysis phase ωt (t ≈ 8e4 s)
+    # makes ω's gradient the most sensitive to it: its central differences
+    # plateau at 5.1e-4 at the chemistry's reltol 1e-4 and at 4.9e-6 at 1e-8.
+    adj = Dict{String, Any}(
+        "functional" => rc["adjoint"]["functional"],
+        "wrt" => ["u0", "params:Mini.dx", "params:Mini.e0", "params:Mini.j0", "params:Mini.k0", "params:Mini.kmix", "params:Mini.u", "params:Mini.vd"]
+    )
+    run = forward!(
+        build_run(
+            Dict{String, Any}(
+                "esm_integrator" => pp.plan["esm_integrator"], "schedule" => pp.plan["schedule"],
+                "step" => pp.plan["step"], "adjoint" => adj
+            ); tspan = pp.prob.tspan, prob = pp.prob
+        )
+    )
+    @test run.retcode == "Success"
+    case = Dict{String, Any}("id" => "m4.reseact_mini.adjoint_params")
+    for chk in (
+            Dict{String, Any}("check" => "dot_product", "rtol" => 1.0e-12),
+            Dict{String, Any}("check" => "replay"),
+            Dict{String, Any}("check" => "fd_gradient", "rtol" => 1.0e-6, "epsilons" => [1.0e-4, 1.0e-5, 1.0e-6]),
+        )
+        CHECKS[chk["check"]](case, run, chk)
+        @test last(OUTCOMES).passed
+    end
+end

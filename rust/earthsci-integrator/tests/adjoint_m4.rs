@@ -91,13 +91,19 @@ fn planned_gradient(id: &str, rtol: f64) {
     let spec = RunSpec::<f64>::with_problem(lp.problem, &rcrun, lp.tspan, None)
         .unwrap_or_else(|e| panic!("{id}: run spec: {e}"));
     let (u0, p) = (spec.u0(), spec.problem.p.clone());
-    let run = spec.forward(&u0, &p).unwrap_or_else(|e| panic!("{id}: forward: {e}"));
+    let run = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("{id}: forward: {e}"));
     let g = spec.gradient(&run, &p).unwrap();
     // The hand-written M1 case.
     let rc1 = RunConfig::from_value(&c1["run_config"]).unwrap();
     let t1 = c1["tspan"].as_array().unwrap();
-    let spec1 = RunSpec::<f64>::new(&rc1, (t1[0].as_f64().unwrap(), t1[1].as_f64().unwrap()), None)
-        .unwrap();
+    let spec1 = RunSpec::<f64>::new(
+        &rc1,
+        (t1[0].as_f64().unwrap(), t1[1].as_f64().unwrap()),
+        None,
+    )
+    .unwrap();
     let (u01, p1) = (spec1.u0(), spec1.problem.p.clone());
     let run1 = spec1.forward(&u01, &p1).unwrap();
     let g1 = spec1.gradient(&run1, &p1).unwrap();
@@ -117,9 +123,17 @@ fn planned_gradient(id: &str, rtol: f64) {
         );
     }
     for (a, b) in g.u0.iter().zip(&g1.u0) {
-        assert!(close(*a, *b, rtol), "{id}: u0 gradient {:?} vs {:?}", g.u0, g1.u0);
+        assert!(
+            close(*a, *b, rtol),
+            "{id}: u0 gradient {:?} vs {:?}",
+            g.u0,
+            g1.u0
+        );
     }
-    pass(check_fd(&spec, &run, &g, 1e-6, &[1e-3, 1e-4, 1e-5]), &format!("{id} fd"));
+    pass(
+        check_fd(&spec, &run, &g, 1e-6, &[1e-3, 1e-4, 1e-5]),
+        &format!("{id} fd"),
+    );
     pass(check_replay(&spec, &run, &u0, &p), &format!("{id} replay"));
 }
 
@@ -135,4 +149,105 @@ fn planned_parameter_gradients() {
     ] {
         planned_gradient(id, rtol);
     }
+}
+
+/// reseact_mini (spec/toy-problems.md §5.1) with an adjoint with respect to
+/// the initial state and every scalar parameter: the planner fixture
+/// `reseact_mini/adjoint_params` over [79200, 84600] s (18 macro steps, one
+/// forcing epoch boundary), a data-fed chemistry leaf (TRBDF2) after an
+/// SSPRK43 transport leaf. Frozen-tape finite differences and bitwise replay;
+/// the gradient is written for the comparison with Julia.
+#[test]
+fn reseact_mini_parameter_gradient() {
+    use earthsci_integrator::forcing::DataOptions;
+    use earthsci_integrator::planned::load_plan_with;
+    let fx = repo().join("tests/conformance/plans/fixtures/reseact_mini");
+    let mut rc: Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.join("adjoint_params.run.json")).unwrap())
+            .unwrap();
+    let model = fx
+        .join(rc["model"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    rc["model"] = Value::from(model.to_string_lossy().to_string());
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adjoint_m4");
+    std::fs::create_dir_all(&work).unwrap();
+    let rcpath = work.join("reseact_mini.adjoint_params.run.json");
+    std::fs::write(&rcpath, rc.to_string()).unwrap();
+    let dir = work.join("reseact_mini.adjoint_params");
+    let _ = std::fs::remove_dir_all(&dir);
+    let tspan = (79200.0, 84600.0);
+    let opts = Options {
+        time: Some(serde_json::json!({"start": tspan.0, "end": tspan.1})),
+    };
+    plan(&rcpath, &opts, &AstDiffBands)
+        .and_then(|p| p.write(&dir))
+        .unwrap_or_else(|e| panic!("plan: {e}"));
+    let data = DataOptions {
+        model: Some(model.clone()),
+        cache_dir: Some(work.join("esio-cache")),
+        ..Default::default()
+    };
+    let lp = load_plan_with::<f64>(&dir, &data).unwrap_or_else(|e| panic!("load: {e}"));
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("plan.json")).unwrap()).unwrap();
+    // The run is with respect to every scalar parameter but the record
+    // interval `Mini.dtrec`: it sets where the blend weight frac(t/dtrec)
+    // returns to 0, and moving that point off the fixed forcing epoch
+    // boundary puts a jump in the frozen-tape map, so its central
+    // differences do not converge (the adjoint gives the branch-wise
+    // derivative, spec/adjoint.md §2.4). Nor `Mini.omega`: the adjoint of
+    // an implicit step is exact only up to the forward Newton tolerance
+    // (§7.2), and the photolysis phase ωt (t ≈ 8e4 s) makes ω's gradient the
+    // most sensitive to it (Julia: central differences plateau at 5.1e-4 at
+    // the chemistry's reltol 1e-4, 4.9e-6 at 1e-8).
+    let mut adj = rc["adjoint"].clone();
+    adj["wrt"] = serde_json::json!([
+        "u0",
+        "params:Mini.dx",
+        "params:Mini.e0",
+        "params:Mini.j0",
+        "params:Mini.k0",
+        "params:Mini.kmix",
+        "params:Mini.u",
+        "params:Mini.vd"
+    ]);
+    let rcrun = RunConfig::from_value(&serde_json::json!({
+        "esm_integrator": "0.1.0", "model": "model.esm",
+        "schedule": pj["schedule"], "step": pj["step"], "adjoint": adj,
+    }))
+    .unwrap();
+    let spec = RunSpec::<f64>::with_problem_and_tstops(
+        lp.problem,
+        &rcrun,
+        tspan,
+        None,
+        lp.timeline.refresh_times(),
+    )
+    .unwrap_or_else(|e| panic!("run spec: {e}"));
+    let (u0, p) = (spec.u0(), spec.problem.p.clone());
+    let run = spec
+        .forward(&u0, &p)
+        .unwrap_or_else(|e| panic!("forward: {e}"));
+    let g = spec.gradient(&run, &p).unwrap();
+    println!("J = {:.17e}, accepted {}", g.functional, run.accepted);
+    let named: serde_json::Map<String, Value> = spec
+        .problem
+        .param_names
+        .iter()
+        .zip(&g.p)
+        .map(|(n, v)| (n.clone(), Value::from(*v)))
+        .collect();
+    println!("p̄ = {}", Value::Object(named.clone()));
+    std::fs::write(
+        work.join("reseact_mini.adjoint_params.gradient.json"),
+        serde_json::json!({"J": g.functional, "p": named, "u0": g.u0}).to_string(),
+    )
+    .unwrap();
+    assert!(g.p.iter().all(|x| x.is_finite()));
+    pass(
+        check_fd(&spec, &run, &g, 1e-6, &[1e-4, 1e-5, 1e-6]),
+        "reseact_mini fd",
+    );
+    pass(check_replay(&spec, &run, &u0, &p), "reseact_mini replay");
 }
