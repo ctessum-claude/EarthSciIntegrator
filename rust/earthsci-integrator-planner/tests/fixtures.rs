@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 /// Cases whose plans need EarthSciASTDiff's Rust `jacobian_bands2_view`
-/// for their second-order products (spec/plan.md §6.6, D129), which 0.8.0
+/// for their second-order products (spec/plan.md §6.6, D130), which 0.8.0
 /// lacks: the Rust planner refuses them (checked by `julia_only_cases`)
 /// and the goldens are Julia's; the Rust runtime loads those goldens.
 const JULIA_ONLY: &[(&str, &str)] = &[
@@ -272,7 +272,7 @@ fn every_case_is_listed() {
 }
 
 /// The Rust planner refuses the second-order products until EarthSciASTDiff
-/// releases `jacobian_bands2_view` (D129), naming it.
+/// releases `jacobian_bands2_view` (D130), naming it.
 #[test]
 fn julia_only_cases() {
     for (fixture, case) in JULIA_ONLY {

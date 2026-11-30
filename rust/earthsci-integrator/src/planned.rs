@@ -197,7 +197,7 @@ pub struct PlannedOperator {
     /// the plan gives one: `vjp_p` (§8.3).
     pub(crate) vjp: Option<crate::algebraic::Product>,
     /// The second-order products by kind (`hess_u`, `hess_p`, `ft_vjp_u`,
-    /// `ft_vjp_p`; spec/plan.md §6.6, D129), those the plan gives.
+    /// `ft_vjp_p`; spec/plan.md §6.6, D130), those the plan gives.
     pub(crate) hvp: BTreeMap<String, PlannedHvp>,
     /// `jvp_u`/`vjp_u` accumulators, one per thread that is evaluating.
     acc: Mutex<Vec<Vec<f64>>>,
@@ -218,7 +218,7 @@ impl PlannedOperator {
             .collect()
     }
 
-    /// Adds the second-order product `kind` (spec/plan.md §6.6, D129) at
+    /// Adds the second-order product `kind` (spec/plan.md §6.6, D130) at
     /// the model state `u` to `out`; a fault makes `out` NaN.
     fn second_order<T: Scalar>(
         &self,
@@ -380,7 +380,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // ft from the time-derivative document (or zero for an operator
         // that does not depend on t, §8.3, D102); vjp_p from the parameter
         // product, the second-order calls from the second-order products
-        // (§6.6, D129).
+        // (§6.6, D130).
         match call {
             Call::Rhs | Call::JvpU | Call::VjpU | Call::Jac => true,
             Call::Ft => !self.depends_on_t || self.time.is_some(),
@@ -1054,7 +1054,7 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         };
         let mut op = build_operator(name, entry, &m.dofs, m.ncells, rhs, jacobian, time_doc)?;
         op.vjp = vjp;
-        // §6.6 (D129): the second-order products the plan gives.
+        // §6.6 (D130): the second-order products the plan gives.
         for kind in ["hess_u", "hess_p", "ft_vjp_u", "ft_vjp_p"] {
             if let Some(path) = docs.get(&(name.clone(), kind.to_string())) {
                 let h = PlannedHvp::load(
@@ -1415,7 +1415,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
     }
 }
 
-/// A second-order product document (spec/plan.md §6.6, D129;
+/// A second-order product document (spec/plan.md §6.6, D130;
 /// esm-jacobian-spec §9.4) bound to its own canonical layout.
 pub(crate) struct PlannedHvp {
     doc: Document,
