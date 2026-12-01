@@ -1710,6 +1710,13 @@ impl<T: Scalar> Bound<'_, T> {
         held: &RefCell<Vec<Option<Vec<f64>>>>,
     ) {
         let leaf = self.leaf;
+        // §5.4.1 (D165): the held inputs of the leaf's operators, and of
+        // its frozen ones, at the step's start state.
+        for op in leaf.ops.iter().chain(leaf.frozen.iter()) {
+            if op.holds() {
+                self.model(u, &[], |uu, _| op.hold(uu, p, t));
+            }
+        }
         if leaf.frozen.is_empty() {
             return;
         }
