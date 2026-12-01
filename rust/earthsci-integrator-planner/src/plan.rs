@@ -40,8 +40,9 @@ pub struct Options {
 pub struct Documents {
     /// `<op>.rhs.esm`'s bytes.
     pub rhs: Vec<u8>,
-    /// `<op>.jacobian.esm`'s bytes.
-    pub jacobian: Vec<u8>,
+    /// `<op>.jacobian.esm`'s bytes; `None` for an operator the schedule runs
+    /// only frozen (D151).
+    pub jacobian: Option<Vec<u8>>,
     /// `<op>.time_derivative.esm`'s bytes, when §6.7 emits one.
     pub time_derivative: Option<Vec<u8>>,
     /// The first document's kind: `rhs`, or `residual` for an algebraic
@@ -54,7 +55,10 @@ pub struct Documents {
 impl Documents {
     /// Each document by kind, in the order they are written.
     pub fn kinds(&self) -> Vec<(&'static str, &Vec<u8>)> {
-        let mut out = vec![(self.rhs_kind, &self.rhs), ("jacobian", &self.jacobian)];
+        let mut out = vec![(self.rhs_kind, &self.rhs)];
+        if let Some(j) = &self.jacobian {
+            out.push(("jacobian", j));
+        }
         if let Some(t) = &self.time_derivative {
             out.push(("time_derivative", t));
         }
@@ -397,6 +401,11 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
     // The scale of the used data-fed parameters, after pass 3 (§4.1).
     check_forcing_scale(&info)?;
 
+    // D151: an operator the schedule runs only frozen gets no Jacobian
+    // document and no band numbers; nothing reads them. (An `"auto"`
+    // schedule has no `frozen` entry.)
+    let frozen_only = schedule::frozen_only(&schedule::tree(&rc, &info, &ops));
+
     // Pass 4: each operator's band list, from its right-hand-side document,
     // and its structure.
     // Each operator's view is built once (`sysview_flat` checks the lifted
@@ -475,8 +484,10 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             &state_dependent,
         )?;
         trace(&format!("operator {name}: bands and structure"));
-        jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
-        trace(&format!("operator {name}: jacobian document"));
+        if !frozen_only.contains(name) {
+            jac_docs.insert(name.clone(), derived::jacobian_document(&sv, &st.bands)?);
+            trace(&format!("operator {name}: jacobian document"));
+        }
         rhs_docs.insert(name.clone(), doc);
         // Kept for `rhs_sum` (§8.1), which compares the document as loaded.
         rhs_flats.insert(name.clone(), view.flat);
@@ -791,6 +802,13 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             solver_stiffness,
         ) {
             Some(s) => s,
+            // D151: an operator run only frozen has no Jacobian, so no
+            // Gershgorin bound; its tendency is an explicit constant of each
+            // step, and no leaf's strategy reads its stiffness.
+            None if frozen_only.contains(name) => Stiffness {
+                stiff: false,
+                source: StiffnessSource::Frozen,
+            },
             None => {
                 // Rule 4: max_s ρ(u_s, p, t_s) · Δ ≥ 10, except for an
                 // operator whose Jacobian document reads a data-fed
@@ -894,7 +912,7 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
             name.clone(),
             Documents {
                 rhs: derived::to_bytes(doc),
-                jacobian: derived::to_bytes(&jac_docs[name]),
+                jacobian: jac_docs.get(name).map(derived::to_bytes),
                 time_derivative: time_docs.get(name).map(|(d, _)| derived::to_bytes(d)),
                 rhs_kind: if planned.operators[name].is_algebraic() {
                     "residual"
@@ -989,7 +1007,14 @@ pub fn plan(path: &Path, options: &Options, bands: &dyn BandSource) -> Result<Pl
                 ),
             ));
         }
-        numbers.op(name, op, &planned.structures[name], &jac_docs[name])?;
+        // D151: an operator run only frozen has no Jacobian to check.
+        let Some(jac_doc) = jac_docs.get(name) else {
+            planned
+                .validation
+                .push(json!({"check": "non_empty", "operator": name, "passed": true}));
+            continue;
+        };
+        numbers.op(name, op, &planned.structures[name], jac_doc)?;
         numbers.states()?;
         let (base, samples) = numbers.states.as_ref().expect("set above");
         let on = &numbers.ops[name];
@@ -1457,7 +1482,12 @@ impl Planned {
             .documents
             .get(op)
             .ok_or_else(|| internal(format!("no operator {op}")))?;
-        let doc: Value = serde_json::from_slice(&docs.jacobian).map_err(internal)?;
+        let bytes = docs.jacobian.as_ref().ok_or_else(|| {
+            internal(format!(
+                "operator {op} runs only frozen and has no Jacobian document (D151)"
+            ))
+        })?;
+        let doc: Value = serde_json::from_slice(bytes).map_err(internal)?;
         let dofs = self.dofs();
         let prog = Program::new(&doc, (self.interval.start, self.interval.end), &dofs)
             .map_err(internal)?;

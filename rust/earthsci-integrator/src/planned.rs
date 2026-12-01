@@ -303,7 +303,9 @@ pub struct PlannedOperator {
     /// document, beside its canonical DOF.
     rhs_writes: Vec<(usize, usize)>,
     pub(crate) rhs: Document,
-    pub(crate) jacobian: Document,
+    /// `None` for an operator the schedule runs only frozen (D151): it
+    /// provides `rhs` only.
+    pub(crate) jacobian: Option<Document>,
     /// The time-derivative document (spec/plan.md §6.7) with, per band
     /// field, `(program offset, row variable's first canonical DOF,
     /// cells)`; `None` when the plan has none for this operator.
@@ -342,7 +344,8 @@ impl PlannedOperator {
     fn jac_doc(&self, p: &[f64]) -> &Document {
         self.shifted(p)
             .and_then(|s| s.jac.as_ref())
-            .unwrap_or(&self.jacobian)
+            .or(self.jacobian.as_ref())
+            .expect("an operator without a Jacobian document provides no Jacobian call (D151)")
     }
 
     /// Records the first evaluation fault.
@@ -548,7 +551,10 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // The run's epochs are shared by every operator that reads data
         // (§8.4.3); one that reads none adds no stops.
         if self.rhs.prog.forcing_slot_names().is_empty()
-            && self.jacobian.prog.forcing_slot_names().is_empty()
+            && self
+                .jacobian
+                .as_ref()
+                .is_none_or(|j| j.prog.forcing_slot_names().is_empty())
         {
             return Vec::new();
         }
@@ -559,7 +565,8 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
         // that does not depend on t, §8.3, D102); vjp_p and the
         // second-order calls wait for U7 and U8.
         match call {
-            Call::Rhs | Call::JvpU | Call::VjpU | Call::Jac => true,
+            Call::Rhs => true,
+            Call::JvpU | Call::VjpU | Call::Jac => self.jacobian.is_some(),
             Call::Ft => !self.depends_on_t || self.time.is_some(),
             _ => false,
         }
@@ -843,9 +850,10 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
     struct Built {
         name: String,
         rhs_path: String,
-        jac_path: String,
+        // `None` for an operator the schedule runs only frozen (D151).
+        jac_path: Option<String>,
         rhs_prog: RhsProgram,
-        jac_prog: RhsProgram,
+        jac_prog: Option<RhsProgram>,
         time_path: Option<String>,
         time_prog: Option<RhsProgram>,
     }
@@ -876,7 +884,10 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
                 .cloned()
                 .ok_or_else(|| cfg(format!("operator {name}: the plan has no {kind} document")))
         };
-        let (rhs_path, jac_path) = (path_of(first)?, path_of("jacobian")?);
+        let rhs_path = path_of(first)?;
+        // An operator the schedule runs only frozen has no Jacobian
+        // document (spec/plan.md §6.2, D151).
+        let jac_path = docs.get(&(name.clone(), "jacobian".to_string())).cloned();
         let time_path = docs
             .get(&(name.clone(), "time_derivative".to_string()))
             .cloned();
@@ -890,23 +901,34 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         };
         let (rhs_prob, rhs_prog) =
             build_program(&dir.join(&rhs_path), tspan).map_err(|e| refuse(name, &rhs_path, e))?;
-        let (_, jac_prog) =
-            build_program(&dir.join(&jac_path), tspan).map_err(|e| refuse(name, &jac_path, e))?;
+        let jac_prog = match &jac_path {
+            Some(jp) => Some(
+                build_program(&dir.join(jp), tspan)
+                    .map_err(|e| refuse(name, jp, e))?
+                    .1,
+            ),
+            None => None,
+        };
 
         let this = program_dofs(&rhs_prog, |_| false);
-        let jac_states = program_dofs(&jac_prog, |n| n.starts_with(&format!("{JACOBIAN_MODEL}.")));
-        if jac_states.states != this.states {
-            return Err(refuse(
-                name,
-                &jac_path,
-                "its states are not those of the right-hand-side document",
-            ));
+        if let (Some(jp), Some(jprog)) = (&jac_path, &jac_prog) {
+            let jac_states = program_dofs(jprog, |n| n.starts_with(&format!("{JACOBIAN_MODEL}.")));
+            if jac_states.states != this.states {
+                return Err(refuse(
+                    name,
+                    jp,
+                    "its states are not those of the right-hand-side document",
+                ));
+            }
         }
         // §8.4.1: a slot names a data-fed parameter of the plan, with its
         // shape.
         let sizes =
             index_set_sizes(&dir.join(&rhs_path)).map_err(|e| refuse(name, &rhs_path, e))?;
-        let mut progs = vec![(&rhs_prog, &rhs_path), (&jac_prog, &jac_path)];
+        let mut progs = vec![(&rhs_prog, &rhs_path)];
+        if let (Some(jp), Some(path)) = (&jac_prog, &jac_path) {
+            progs.push((jp, path));
+        }
         if let (Some(tp), Some(path)) = (&time_prog, &time_path) {
             progs.push((tp, path));
         }
@@ -1212,7 +1234,10 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
             .map_err(|e| refuse(&b.name, &b.rhs_path, e))?;
         let g = build(&g, &b.rhs_path)?;
         let rhs = shifted(&doc, &b.rhs_path)?;
-        let jac = shifted(&read(&b.jac_path)?, &b.jac_path)?;
+        let jac = match &b.jac_path {
+            Some(jp) => shifted(&read(jp)?, jp)?,
+            None => None,
+        };
         let time = match &b.time_path {
             Some(tp) => shifted(&read(tp)?, tp)?,
             None => None,
@@ -1287,7 +1312,10 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
                     sites,
                     n_params: m.params.len(),
                     rhs: shifted(sp.rhs, &b.rhs_prog, rhs_path)?,
-                    jac: shifted(sp.jac, &b.jac_prog, jac_path)?,
+                    jac: match (&b.jac_prog, jac_path) {
+                        (Some(jp), Some(path)) => shifted(sp.jac, jp, path)?,
+                        _ => None,
+                    },
                     time,
                 })
             }
@@ -1295,12 +1323,21 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         let (rhs_prog, jac_prog, time_prog) = (b.rhs_prog, b.jac_prog, b.time_prog);
         let rhs = Document::new(rhs_prog, &m.dofs, &m.params, &forcing, timeline.clone())
             .map_err(|e| refuse(name, rhs_path, e))?;
-        let jacobian = Document::new(jac_prog, &m.dofs, &m.params, &forcing, timeline.clone())
-            .map_err(|e| refuse(name, jac_path, e))?;
+        let jacobian = match (jac_prog, jac_path) {
+            (Some(jp), Some(path)) => Some(
+                Document::new(jp, &m.dofs, &m.params, &forcing, timeline.clone())
+                    .map_err(|e| refuse(name, path, e))?,
+            ),
+            _ => None,
+        };
         // A document that cannot be evaluated at the initial state is
         // refused here, with EarthSciAST's message, rather than failing
         // every step of the run.
-        for (doc, path) in [(&rhs, rhs_path), (&jacobian, jac_path)] {
+        let mut checked = vec![(&rhs, rhs_path)];
+        if let (Some(j), Some(path)) = (&jacobian, jac_path) {
+            checked.push((j, path));
+        }
+        for (doc, path) in checked {
             doc.eval(&m.u0, &m.p, tspan.0, |_| ())
                 .map_err(|e| refuse(name, path, format!("at the initial state: {e}")))?;
         }
@@ -1316,13 +1353,17 @@ pub fn load_plan_with<T: Scalar>(dir: &Path, data: &DataOptions) -> Result<Loade
         };
         // An operator reference in a band's column index resolves against
         // the right-hand-side document's registry, the bands' source.
-        let band_ops = band_operators(
-            entry["structure"]["bands"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice),
-            &dir.join(rhs_path),
-        )
-        .map_err(|e| refuse(name, rhs_path, e))?;
+        let band_ops = if jacobian.is_some() {
+            band_operators(
+                entry["structure"]["bands"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice),
+                &dir.join(rhs_path),
+            )
+            .map_err(|e| refuse(name, rhs_path, e))?
+        } else {
+            OperatorRegistry::default()
+        };
         operators.push(Arc::new(build_operator(
             name, entry, &m.dofs, &m.shapes, m.ncells, rhs, jacobian, time_doc, switching,
             &band_ops,
@@ -2190,7 +2231,7 @@ fn build_operator(
     shapes: &BTreeMap<String, Vec<String>>,
     ncells: Option<usize>,
     rhs: Document,
-    jacobian: Document,
+    jacobian: Option<Document>,
     time_doc: Option<Document>,
     switching: Option<Switching>,
     band_ops: &OperatorRegistry,
@@ -2222,14 +2263,14 @@ fn build_operator(
     rhs_writes.dedup();
     let writes: Vec<usize> = rhs_writes.iter().map(|&(j, _)| j).collect();
 
-    // The band points, scattered once (spec/plan.md §6.2).
+    // The band points, scattered once (spec/plan.md §6.2); none without a
+    // Jacobian document (an operator run only frozen, D151).
     let mut points = Vec::new();
-    for (k, b) in st["bands"]
+    let bands = st["bands"]
         .as_array()
-        .ok_or_else(|| bad("no bands".into()))?
-        .iter()
-        .enumerate()
-    {
+        .ok_or_else(|| bad("no bands".into()))?;
+    for (k, b) in bands.iter().enumerate() {
+        let Some(jacobian) = &jacobian else { break };
         let field = band_field(k + 1);
         let (base, len) = jacobian
             .prog
