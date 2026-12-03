@@ -965,12 +965,13 @@ function plan_problem(
         entry === nothing && throw(ConfigError("operator '$op': the plan lists no derived document $rel"))
         path = joinpath(dir, rel)
         isfile(path) || throw(ConfigError("operator '$op': $rel is missing from the plan directory"))
-        h = bytes2hex(sha256(read(path)))
+        bytes = read(path)
+        h = bytes2hex(sha256(bytes))
         h == entry["sha256"] || throw(ConfigError("operator '$op': $rel does not match the plan's hash (the plan is stale)"))
-        return path, h
+        return path, h, bytes
     end
     function doc(op, kind)
-        path, h = checked_path(op, kind)
+        path, h, _ = checked_path(op, kind)
         workers = kind == "rhs" ? Int(min(threads, Threads.nthreads())) : 1
         cache === nothing && return build_plan_document(path, op, tspan; arrays, threads = workers)
         # A derived document is self-contained (spec/plan.md §6.1: no data
@@ -998,10 +999,10 @@ function plan_problem(
         rel = "derived/$n.jacobian.esm"
         n in fonly && !haskey(plan["derived"], rel) && return nothing
         if n in candidates && isempty(get(entry, "held", [])) && !haskey(entry["structure"], "column")
-            path, _ = checked_path(n, "jacobian")
+            path, _, bytes = checked_path(n, "jacobian")
             # Keep the verified source so that derivatives still work after a
             # temporary plan directory is removed.
-            src = JSON.parsefile(path)
+            src = JSON.parse(String(bytes))
             if deferable_jacobian(src, rhs[n], entry)
                 deferred[n] = (path, src)
                 return nothing
@@ -1512,7 +1513,7 @@ function explicit_jacobian_candidates(root)
     for node in allnodes(root)
         alg = get(TABLEAUS, get(node.spec, "alg", ""), nothing)
         explicit = is_leaflike(node) && alg !== nothing && alg.family === :explicit_rk &&
-            get(get(node.spec, "control", Dict()), "dt_scope", "auto") == "global"
+            get(get(node.spec, "control", Dict()), "dt_scope", "auto") in ("auto", "global")
         union!(explicit ? eligible : eager, first.(operator_refs(node)))
         union!(eager, first.(frozen_refs(node)))
     end
