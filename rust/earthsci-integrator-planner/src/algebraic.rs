@@ -939,7 +939,9 @@ pub fn check_schedule(
             continue;
         }
         let o = solve_op(n);
-        let (frozen, nfreeze) = node_frozen(n, info);
+        // D221: a node's last_pass observeds are its own; the operator's
+        // frozen documents list those of every node after the shared ones.
+        let (frozen, nfreeze) = node_frozen_shared(n, info);
         match first.get(&o) {
             Some((f, ff, fk)) if *ff != frozen || *fk != nfreeze => {
                 return Err(refuse(
@@ -1047,6 +1049,40 @@ fn check_relax(
                             codes::SOLVE_RELAX_INVALID,
                             at,
                             format!("the relax {part} {v} of {z} has the shape {sh:?}, neither scalar nor {z}'s"),
+                        ));
+                    }
+                }
+            }
+            // D221: last_pass takes states that are no algebraic unknown to
+            // observeds of the same shape.
+            if let Some(mp) = rx.get("last_pass").and_then(Value::as_object) {
+                let mut keys: Vec<&String> = mp.keys().collect();
+                keys.sort();
+                for y in keys {
+                    let at = ptr(&ptr(&at_r, "last_pass"), y);
+                    if !info.is_name(y) {
+                        return Err(refuse(
+                            codes::NAME_UNRESOLVED,
+                            at,
+                            format!("relax last_pass key {y} is not a name of the flattened model"),
+                        ));
+                    }
+                    if !info.is_state(y) || info.solved.contains(y.as_str()) {
+                        return Err(refuse(
+                            codes::NAME_WRONG_KIND,
+                            at,
+                            format!("relax last_pass key {y} of node {} is not a state that no solve has as an unknown (spec/methods.md §15.9, D221)", n.id()),
+                        ));
+                    }
+                    let v = mp[y].as_str().unwrap_or_default();
+                    need_observed(info, v, at.clone(), &format!("the relax last_pass of {y}"))?;
+                    let sh = observed_shape(info, v);
+                    let want = info.shapes.get(y.as_str()).cloned().unwrap_or_default();
+                    if sh != want {
+                        return Err(refuse(
+                            codes::SOLVE_RELAX_INVALID,
+                            at,
+                            format!("the relax last_pass {v} of {y} has the shape {sh:?}, not {y}'s {want:?} (spec/methods.md §15.9, D221)"),
                         ));
                     }
                 }
@@ -2031,9 +2067,14 @@ pub fn bounds_json(info: &ModelInfo, op: &Operator) -> Option<Value> {
 /// observed, the observeds its method's scale names (keys in code-point
 /// order), and the observeds its unknowns' bounds name (unknowns in
 /// code-point order, lb before ub), then a relax method's observeds
-/// (capacity, measure, snap, stop, keys in code-point order; D173); and how
+/// (capacity, measure, snap, stop, keys in code-point order; D173) and its
+/// last_pass observeds (targets in code-point order; D221); and how
 /// many of the first are picard's freeze.
 pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
+    node_frozen_with(n, info, true)
+}
+
+fn node_frozen_with(n: &Node, info: &ModelInfo, last_pass: bool) -> (Vec<String>, usize) {
     let meth = match &n.kind {
         Kind::Solve => n.value.get("method"),
         _ => n.value.get("initialize"),
@@ -2108,7 +2149,38 @@ pub fn node_frozen(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
             }
         }
     }
+    // D221: then its last_pass observeds, targets in code-point order.
+    if last_pass {
+        for v in node_last_pass(n) {
+            add(&v);
+        }
+    }
     (out, nfreeze)
+}
+
+/// A `relax` solve node's `last_pass` observeds (D221), targets in
+/// code-point order; empty for another node.
+pub fn node_last_pass(n: &Node) -> Vec<String> {
+    let Some(mp) = n
+        .value
+        .get("method")
+        .and_then(|m| m.get("relax"))
+        .and_then(|r| r.get("last_pass"))
+        .and_then(Value::as_object)
+    else {
+        return vec![];
+    };
+    let mut keys: Vec<&String> = mp.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .filter_map(|y| mp[y].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A solving node's frozen observeds without its `last_pass` ones (D221):
+/// what the solve nodes of one operator must agree on (D201).
+pub fn node_frozen_shared(n: &Node, info: &ModelInfo) -> (Vec<String>, usize) {
+    node_frozen_with(n, info, false)
 }
 
 /// Whether `name` is a parameter, or an observed that depends on no state

@@ -950,7 +950,22 @@ fn plan_read(
             unknowns: crate::algebraic::node_unknowns(n, &ops, &info),
         };
         let pairing = crate::algebraic::pair_node(&info, &sn)?;
-        let (frozen, nfreeze) = crate::algebraic::node_frozen(n, &info);
+        let (frozen, nfreeze) = crate::algebraic::node_frozen_shared(n, &info);
+        // D221: the shared frozen observeds, then the last_pass observeds of
+        // every solve node of the operator, in tree order.
+        let mut frozen = frozen;
+        if matches!(n.kind, Kind::Solve) {
+            let o = n.value["solve"].as_str().unwrap_or_default();
+            for m in root.preorder() {
+                if matches!(m.kind, Kind::Solve) && m.value["solve"].as_str() == Some(o) {
+                    for v in crate::algebraic::node_last_pass(m) {
+                        if !frozen.contains(&v) {
+                            frozen.push(v);
+                        }
+                    }
+                }
+            }
+        }
         let mut i = 0;
         for o in &names {
             let k = ops[o].residuals.len();
