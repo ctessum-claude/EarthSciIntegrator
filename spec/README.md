@@ -24,7 +24,7 @@ Chapters still to come: linear and nonlinear solvers beyond what methods.md stat
 
 ## Upstream versions
 
-The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.20.0`.
+The implementations use these sibling releases. Conformance tier 0 pins the EarthSciAST Python binding to `earthsci-ast==0.20.1`.
 
 | Package | Version | Used for |
 |---|---|---|
