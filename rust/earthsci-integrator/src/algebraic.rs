@@ -1242,7 +1242,8 @@ pub fn newton_stats() -> (u64, u64, u64) {
 }
 
 fn count(k: usize) {
-    NEWTON_STATS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A lane's run of a node round that is discarded counts nothing (D252).
+    crate::lanes::count(&NEWTON_STATS[k], 1);
 }
 
 /// The outcome of a solve.
@@ -1450,6 +1451,7 @@ fn same_bits(a: &[f64], b: &[f64]) -> bool {
 /// The last whole-domain evaluation of a solve invocation (spec/methods.md
 /// §15.10, D245): the unknowns and parameters it was made at, and what it
 /// gave, `G`, the frozen observeds or both.
+#[derive(Clone)]
 struct LastEval {
     z: Vec<f64>,
     p: Vec<f64>,
@@ -1461,7 +1463,7 @@ struct LastEval {
 /// observeds (spec/methods.md §15.10, D245): an evaluation at the unknowns
 /// and parameters of the last one takes its values, and the frozen residual
 /// document gives both when it gives the residual.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Evals {
     last: Option<LastEval>,
 }
@@ -1472,6 +1474,10 @@ impl Evals {
         self.last
             .as_mut()
             .filter(|e| same_bits(&e.z, z) && same_bits(&e.p, p))
+    }
+
+    fn has_vals(&mut self, z: &[f64], p: &[f64]) -> bool {
+        self.at(z, p).is_some_and(|e| e.vals.is_some())
     }
 
     /// Records what an evaluation at `z` and `p` gave, beside what the
@@ -1495,13 +1501,6 @@ impl Evals {
                 })
             }
         }
-    }
-
-    /// Whether the frozen observeds at `z` and `p` are kept, so that
-    /// [`Evals::vals`] evaluates nothing (the profile counts evaluations
-    /// made, spec/profile.md §3.3).
-    fn holds_vals(&mut self, z: &[f64], p: &[f64]) -> bool {
-        self.at(z, p).is_some_and(|e| e.vals.is_some())
     }
 
     /// `G(z)`.
@@ -2032,7 +2031,7 @@ fn attempt<T: Scalar>(
     if m.rel_change.is_none() && conv(&z, &g) <= m.tol {
         return Ok((z, true, 0));
     }
-    if fz.is_some() && m.rel_change.is_some() && !ev.holds_vals(&z, p) {
+    if fz.is_some() && m.rel_change.is_some() && !ev.has_vals(&z, p) {
         crate::profile::solve_count(crate::profile::Counter::StartEvaluations, 1);
     }
     let mut o = observed(ev, &z)?;
@@ -2438,11 +2437,11 @@ fn relax_attempt<T: Scalar>(
     let nz = z0.len();
     let names = f.names();
     let mut z = proj(z0, l, h);
-    // Step 1 of the first pass, over the whole domain: the invocation's
-    // evaluation at the warm start when the projection changed nothing.
-    if !ev.holds_vals(&z, p) {
+    if !ev.has_vals(&z, p) {
         crate::profile::solve_count(crate::profile::Counter::StartEvaluations, 1);
     }
+    // Step 1 of the first pass, over the whole domain: the invocation's
+    // evaluation at the warm start when the projection changed nothing.
     let (mut vals, mut g) = ev.both(r, f, &z, p).map_err(fail)?;
     let sizes: Vec<usize> = vals.iter().map(Vec::len).collect();
     // D221: the frozen observed of each `last_pass` target, and the iterate
@@ -2486,6 +2485,31 @@ fn relax_attempt<T: Scalar>(
     // still taking passes; `vals` keeps step 1's.
     let mut snapped_vals: Vec<Vec<f64>> = Vec::new();
     let mut active: Vec<usize> = Vec::new();
+    // D252: a lane of a lock-step batch resumes at the pass where its last
+    // run stopped, with what the passes before it left.
+    let resume = crate::lanes::node_loop::<RelaxPass>();
+    let mut first = 1;
+    // A resumed run's first pass makes the evaluation the run before it
+    // stopped at, now served: it does not stop there.
+    let mut resumed = false;
+    if let Some((_, Some(st))) = &resume {
+        first = st.k;
+        resumed = true;
+        z.clone_from(&st.z);
+        vals.clone_from(&st.vals);
+        g.clone_from(&st.g);
+        z_start.clone_from(&st.z_start);
+        stopped.clone_from(&st.stopped);
+        phi_old.clone_from(&st.phi_old);
+        a_old.clone_from(&st.a_old);
+        snapped_vals.clone_from(&st.snapped_vals);
+        *ev = st.ev.clone();
+    }
+    let mut at_top = SaveAtStop {
+        id: resume.map(|(id, _)| id),
+        top: None,
+        effect_checkpoint: 0,
+    };
     let both_at_cells = T::NAME == "f64" && bl.cells.is_some_and(|c| c.gives_residual());
     // The `last_pass` observeds at `z_start`.
     let report = |z_start: &[f64],
@@ -2502,14 +2526,32 @@ fn relax_attempt<T: Scalar>(
             return Ok(());
         }
         // One more evaluation of the frozen documents.
-        if !ev.holds_vals(z_start, p) {
+        if !ev.has_vals(z_start, p) {
             crate::profile::solve_count(crate::profile::Counter::ObservedEvaluations, 1);
         }
         let vals = ev.vals(r, f, z_start, p).map_err(fail)?;
         out.extend(reported.iter().map(|&k| vals[k].clone()));
         Ok(())
     };
-    for k in 1..=m.maxiter {
+    for k in first..=m.maxiter {
+        if at_top.id.is_some()
+            && !(resumed && k == first)
+            && crate::lanes::node_stopped() == Some(false)
+        {
+            at_top.effect_checkpoint = crate::lanes::node_effect_checkpoint();
+            at_top.top = Some(RelaxPass {
+                k,
+                z: z.clone(),
+                vals: vals.clone(),
+                g: g.clone(),
+                z_start: z_start.clone(),
+                stopped: stopped.clone(),
+                phi_old: phi_old.clone(),
+                a_old: a_old.clone(),
+                snapped_vals: snapped_vals.clone(),
+                ev: ev.clone(),
+            });
+        }
         if crate::profile::enabled() {
             crate::profile::solve_count(crate::profile::Counter::Iterations, 1);
             let iterating = stopped.iter().filter(|&&x| !x).count();
@@ -2658,6 +2700,40 @@ fn relax_attempt<T: Scalar>(
     Ok((z, m.accept, m.maxiter))
 }
 
+/// What a `relax` attempt holds at the start of its pass `k`: everything
+/// its passes change, so that a lane of a lock-step batch can resume there
+/// (D252).
+#[derive(Clone)]
+struct RelaxPass {
+    k: usize,
+    z: Vec<f64>,
+    vals: Vec<Vec<f64>>,
+    g: Vec<f64>,
+    z_start: Vec<f64>,
+    stopped: Vec<bool>,
+    phi_old: Vec<f64>,
+    a_old: Vec<f64>,
+    snapped_vals: Vec<Vec<f64>>,
+    ev: Evals,
+}
+
+/// The start of a loop's current iteration, saved for a lane of a
+/// lock-step batch when its run stops at an evaluation in the iteration,
+/// however the loop is left (D252).
+struct SaveAtStop<S: 'static> {
+    id: Option<usize>,
+    top: Option<S>,
+    effect_checkpoint: usize,
+}
+
+impl<S: 'static> Drop for SaveAtStop<S> {
+    fn drop(&mut self) {
+        if let (Some(id), Some(top)) = (self.id, self.top.take()) {
+            crate::lanes::node_loop_save(id, self.effect_checkpoint, top);
+        }
+    }
+}
+
 /// A solve's lower and upper bounds and scales, per unknown DOF.
 type BoxScale = (Vec<f64>, Vec<f64>, Vec<f64>);
 
@@ -2685,7 +2761,7 @@ pub fn run_solve<T: Scalar>(
     let bounds = |pv: &[f64], evals: &mut Evals| -> Result<BoxScale, Error> {
         let obs: Observed = match &info.frozen {
             Some(Frozen(f)) => {
-                if !evals.holds_vals(warm, pv) {
+                if !evals.has_vals(warm, pv) {
                     crate::profile::solve_count(crate::profile::Counter::StartEvaluations, 1);
                 }
                 let vals = evals
@@ -2820,7 +2896,7 @@ pub fn run_solve<T: Scalar>(
     // `last_pass` observeds are at its solution.
     if let (true, true, Some(rx), Some(f)) = (ok, last.is_empty(), m.relax.as_ref(), fz) {
         if !rx.last_pass.is_empty() {
-            if !ev.holds_vals(&z, &pp) {
+            if !ev.has_vals(&z, &pp) {
                 crate::profile::solve_count(crate::profile::Counter::ObservedEvaluations, 1);
             }
             let vals = ev
