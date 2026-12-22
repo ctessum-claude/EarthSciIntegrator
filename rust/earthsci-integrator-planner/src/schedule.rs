@@ -2554,6 +2554,10 @@ pub fn write(
                 if let Some(reuse) = tol.get("reuse_jacobian") {
                     t["reuse_jacobian"] = reuse.clone();
                 }
+                // D274: the located switch's tolerance, as given.
+                if let Some(c) = tol.get("locate_rtol") {
+                    t["locate_rtol"] = c.clone();
+                }
                 out.insert("tolerance".into(), t);
             }
         }

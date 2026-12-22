@@ -162,6 +162,8 @@ function resolve_subcycle_groups!(ctx, n::SNode, out::AbstractDict)
             out["tolerance"]["switching"] = Any[switching_of(m, n.spec)...]
         end
         haskey(tol, "reuse_jacobian") && (out["tolerance"]["reuse_jacobian"] = tol["reuse_jacobian"])
+        # D274: the located switch's tolerance, as given.
+        haskey(tol, "locate_rtol") && (out["tolerance"]["locate_rtol"] = tol["locate_rtol"])
     end
     return out
 end

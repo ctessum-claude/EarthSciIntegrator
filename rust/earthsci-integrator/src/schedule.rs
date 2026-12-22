@@ -178,9 +178,14 @@ pub struct GroupTolerance {
     /// Which held inputs of each held operator `hold` names and which
     /// located regime each is, found once for all its trials.
     pub(crate) masks: Arc<crate::forcing::HoldMasks>,
-    /// `tolerance.reuse_jacobian` (D219): the child's Rosenbrock leaves
-    /// form their Jacobian once per start point of the trials.
-    pub reuse_jacobian: bool,
+    /// `tolerance.reuse_jacobian`: `true` (D219), the child's Rosenbrock
+    /// leaves form their Jacobian once per start point of the trials;
+    /// `"trial"` (D273), every step of a trial uses the start's and the
+    /// steps of one size share its factorization.
+    pub reuse_jacobian: crate::leaf::JacobianReuse,
+    /// `tolerance.locate_rtol` (D274): `c` of the located switch's
+    /// tolerance `max(location_tol, c·reltol·h)` over a trial of size `h`.
+    pub locate_rtol: Option<f64>,
 }
 
 /// The Rosenbrock methods whose order holds with any Jacobian
@@ -1457,14 +1462,27 @@ impl<T: Scalar> Schedule<T> {
                         Some(v) => Err(Error::Config(format!("subcycle {id}: tolerance.{k} {v}"))),
                     }
                 };
+                use crate::leaf::JacobianReuse;
                 let reuse_jacobian = match tol.get("reuse_jacobian") {
-                    None => false,
-                    Some(serde_json::Value::Bool(b)) => *b,
+                    None | Some(serde_json::Value::Bool(false)) => JacobianReuse::Off,
+                    Some(serde_json::Value::Bool(true)) => JacobianReuse::Start,
+                    Some(serde_json::Value::String(s)) if s == "trial" => JacobianReuse::Trial,
                     Some(v) => {
                         return Err(Error::Config(format!(
                             "subcycle {id}: tolerance.reuse_jacobian {v}"
                         )))
                     }
+                };
+                let locate_rtol = match tol.get("locate_rtol") {
+                    None => None,
+                    Some(v) => match v.as_f64() {
+                        Some(c) if c.is_finite() && c > 0.0 => Some(c),
+                        _ => {
+                            return Err(Error::Config(format!(
+                                "subcycle {id}: tolerance.locate_rtol {v}"
+                            )))
+                        }
+                    },
                 };
                 let located = names("locate")?;
                 let locate = if located.is_empty() {
@@ -1498,7 +1516,7 @@ impl<T: Scalar> Schedule<T> {
                     variable_dofs(pb, n)?;
                 }
                 (
-                    Some((reltol, hold, locate, reuse_jacobian)),
+                    Some((reltol, hold, locate, (reuse_jacobian, locate_rtol))),
                     abstol,
                     uncontrolled,
                 )
@@ -1566,10 +1584,11 @@ impl<T: Scalar> Schedule<T> {
         };
         // D219: a Jacobian reused over a trial's start point keeps the
         // order of a W-method only.
-        if let Some((.., true)) = &reltol {
+        if let Some((.., (reuse, _))) = &reltol {
+            let reused = *reuse != crate::leaf::JacobianReuse::Off;
             for &k in &groups[0].leaves {
                 if let LeafMethod::Ros(m, _) = &self.leaves[k].method {
-                    if !W_METHODS.contains(&m.name.as_str()) {
+                    if reused && !W_METHODS.contains(&m.name.as_str()) {
                         return Err(Error::Config(format!(
                             "subcycle {id}: tolerance.reuse_jacobian needs W-method Rosenbrock leaves ({}); leaf {} uses {}",
                             W_METHODS.join(", "),
@@ -1581,11 +1600,11 @@ impl<T: Scalar> Schedule<T> {
             }
         }
         let tolerance = reltol.map(
-            |(reltol, hold, locate, reuse_jacobian): (
+            |(reltol, hold, locate, (reuse_jacobian, locate_rtol)): (
                 _,
                 Vec<String>,
                 Option<GroupLocate>,
-                bool,
+                (crate::leaf::JacobianReuse, Option<f64>),
             )| {
                 let order = self.child_order(child, &groups[0].child, after, &hold);
                 let hold: Arc<[String]> = Arc::from(hold);
@@ -1596,6 +1615,7 @@ impl<T: Scalar> Schedule<T> {
                     hold,
                     locate,
                     reuse_jacobian,
+                    locate_rtol,
                     order,
                 }
             },
@@ -4423,9 +4443,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             self.check_stop()?;
             // Keep this start's Jacobians through retries and the locator,
             // then discard them when an accepted pair moves the start.
-            let _reuse = tol
-                .reuse_jacobian
-                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+            let _reuse = (tol.reuse_jacobian != crate::leaf::JacobianReuse::Off)
+                .then(|| crate::leaf::JacReuseScope::enter::<T>(a, tol.reuse_jacobian));
             let (history, r0, r1, regime) = match carried.take() {
                 Some((history, r0, r1, regime)) => (history, r0, r1, Some(regime)),
                 None => {
@@ -4549,9 +4568,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // One substep over [a, b], compared with and then
                 // discarded. For events, compare on the pre-switch side,
                 // then take only the two halves over the event interval.
+                // D273: the whole substep's steps factor their own `W`, and
+                // the second half's take the first half's factors.
+                let roles = tol.reuse_jacobian == crate::leaf::JacobianReuse::Trial;
                 let (y1, p1) = if event.is_none() || probe {
                     put_own(u, writes, &y);
+                    let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Own);
                     tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, b));
+                    drop(role);
                     let y1 = own(u);
                     let p1 = probe.then(|| self.p.clone());
                     restore(self, mark);
@@ -4561,7 +4585,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 };
                 // Two over [a, m] and [m, b].
                 put_own(u, writes, &y);
+                let pair = crate::leaf::new_pair();
+                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::First(pair));
                 tr!(self.rest(&gr.child, after, &mut history.clone(), u, a, m));
+                drop(role);
                 let rm = self.tape_out.len();
                 let mut hm = tr!(self.lead(&gr.child, after, u, m));
                 // D215: a trial tested for crossing is tested at its
@@ -4573,7 +4600,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // The midpoint's leading records belong to the second half.
                 let rm1 = self.tape_out.len();
                 self.stamp_solves(rm..rm1, b - m);
+                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Second(pair));
                 tr!(self.rest(&gr.child, after, &mut hm, u, m, b));
+                drop(role);
                 let y2 = own(u);
                 drop(trial);
                 let mut e = trial_error(y1.as_deref(), &y2);
@@ -4594,9 +4623,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             .is_ok_and(|rb| l.changed(&masks, ra, &rb).iter().any(|&c| c))
                         {
                             let counts = (self.rhs_calls, self.integral, self.stop_states.len());
-                            let _reuse = tol
-                                .reuse_jacobian
-                                .then(|| crate::leaf::JacReuseScope::enter::<T>(a));
+                            let _reuse = (tol.reuse_jacobian != crate::leaf::JacobianReuse::Off)
+                                .then(|| {
+                                    crate::leaf::JacReuseScope::enter::<T>(a, tol.reuse_jacobian)
+                                });
                             let quarters = self.probe_quarters(
                                 &gr.child,
                                 after,
@@ -4682,6 +4712,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                                 &history,
                                 a,
                                 b,
+                                tol.locate_rtol.map_or(0.0, |c| c * reltol * (b - a)),
+                                roles,
                                 &|| hold_scope(),
                                 &restore,
                                 mark,
@@ -4804,7 +4836,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Locates the switch of a trial from `a` to `b` that crossed
     /// (spec/methods.md §18.6, D212, D214, D215): the bracket `(lo, hi]` of
-    /// trial sizes, at most [`location_tol`] wide, such that the
+    /// trial sizes, at most [`location_tol`] wide or `floor` (D274) when
+    /// wider, such that the
     /// second run of a trial of size `lo` is in the regime `ra` of its
     /// start at its midpoint and its end and that of size `hi` is not. Each
     /// iterate runs the two halves in `u` from the group's values `y` (at
@@ -4835,11 +4868,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         history: &[Vec<f64>],
         a: f64,
         b: f64,
+        floor: f64,
+        roles: bool,
         scope: &dyn Fn() -> Option<TrialHoldScope>,
         restore: &dyn Fn(&mut Self, usize),
         mark: usize,
     ) -> Result<(f64, f64, Regime), Error> {
-        let tol = location_tol(a, b);
+        // D274: `tolerance.locate_rtol` coarsens it to `c·reltol·h`.
+        let tol = location_tol(a, b).max(floor);
         let mut loc = crate::locate::SwitchLocator::new(
             b - a,
             tol,
@@ -4856,10 +4892,15 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
             let (bx, mx) = (a + x, a + x / 2.0);
             let trial = scope();
             put_own(u, writes, y);
+            let pair = crate::leaf::new_pair();
+            let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::First(pair));
             self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+            drop(role);
             let mut hm = self.lead(&gr.child, after, u, mx)?;
             let rmx = l.eval(u, &self.p, mx)?;
+            let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Second(pair));
             self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+            drop(role);
             drop(trial);
             self.lead(&gr.child, after, u, bx)?;
             let r = l.eval(u, &self.p, bx)?;
@@ -4901,9 +4942,14 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 let (bx, mx) = (a + x, a + x / 2.0);
                 let trial = scope();
                 put_own(u, writes, y);
+                let pair = crate::leaf::new_pair();
+                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::First(pair));
                 self.rest(&gr.child, after, &mut history.to_vec(), u, a, mx)?;
+                drop(role);
                 let mut hm = self.lead(&gr.child, after, u, mx)?;
+                let role = crate::leaf::trial_role(roles, crate::leaf::TrialRole::Second(pair));
                 self.rest(&gr.child, after, &mut hm, u, mx, bx)?;
+                drop(role);
                 drop(trial);
                 self.lead(&gr.child, after, u, bx)?;
                 let r = l.eval(u, &self.p, bx)?;

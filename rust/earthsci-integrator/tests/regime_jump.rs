@@ -134,16 +134,89 @@ fn a_map_that_jumps_at_the_switch() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 
+    let first_x = first.unwrap();
     let mut rc = config(0.5, 1e-3);
     rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!(true);
-    let (_, reused_before) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let (formed_before, reused_before) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_before = earthsci_integrator_solvers::counters::factorizations();
     let (located_before, _, _) = locate_stats();
     let (out, spec) = run("jacobian_reuse", &rc, "regime_jump.esm");
-    let (_, reused_after) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let (formed_start, reused_after) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_start = earthsci_integrator_solvers::counters::factorizations() - factored_before;
+    let formed_start = formed_start - formed_before;
     assert!(reused_after > reused_before, "expected cached Jacobians");
     assert_eq!(locate_stats().0 - located_before, 2);
-    assert_eq!(last(&out, &spec, "Box.x"), first.unwrap());
+    assert_eq!(last(&out, &spec, "Box.x"), first_x);
     assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
+
+    // D273: every step of a trial uses its start's Jacobian, and the second
+    // half of a trial or of a location iterate takes the first half's
+    // factors. The leaf takes one step per run, so a trial factors once for
+    // its whole substep and once for its halves, an iterate once: every
+    // second half takes a factorization and forms none. The leaf's
+    // Jacobian is constant, so only the first half's step size in the
+    // second half's W moves the result.
+    rc["schedule"]["sequence"][0]["tolerance"]["reuse_jacobian"] = json!("trial");
+    let (formed_before, _) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_before = earthsci_integrator_solvers::counters::factorizations();
+    let (first_before, taken_before, own_before) = earthsci_integrator::leaf::trial_factor_stats();
+    let (located_before, _, iterates_before) = locate_stats();
+    let (out, spec) = run("jacobian_trial", &rc, "regime_jump.esm");
+    let (formed_trial, _) = earthsci_integrator::leaf::jacobian_reuse_stats();
+    let factored_trial = earthsci_integrator_solvers::counters::factorizations() - factored_before;
+    let formed_trial = formed_trial - formed_before;
+    let (first, taken, own) = earthsci_integrator::leaf::trial_factor_stats();
+    let (first, taken, own) = (first - first_before, taken - taken_before, own - own_before);
+    let (located, _, iterates) = locate_stats();
+    assert_eq!(located - located_before, 2);
+    assert!(
+        formed_trial < formed_start && factored_trial < factored_start,
+        "trial: {formed_trial} Jacobians and {factored_trial} factorizations; start point: {formed_start} and {factored_start}"
+    );
+    assert_eq!(
+        (taken, own),
+        (first, 0),
+        "pairs' factors: first runs {first}, taken {taken}, second runs' own {own}"
+    );
+    assert!(
+        first >= iterates - iterates_before,
+        "{first} pairs, {} iterates",
+        iterates - iterates_before
+    );
+    for (a, b) in last(&out, &spec, "Box.x").iter().zip(&first_x) {
+        assert!((a - b).abs() <= 1e-12, "trial: x {a} vs {b}");
+    }
+    assert_eq!(last(&out, &spec, "Box.z"), [0.0, 0.0]);
+
+    // D274: a located switch to c·reltol·h. The event trial ends within
+    // that of the switch, a part of it run in the wrong regime, and the
+    // error is c·reltol of the trial's change at most; fewer iterates.
+    let mut rc = config(0.5, 1e-3);
+    let (located_before, _, iterates_before) = locate_stats();
+    run("locate_default", &rc, "regime_jump.esm");
+    let (_, _, iterates_default) = locate_stats();
+    let iterates_default = iterates_default - iterates_before;
+    rc["schedule"]["sequence"][0]["tolerance"]["locate_rtol"] = json!(1.0);
+    let (located_mid, _, iterates_mid) = locate_stats();
+    assert_eq!(located_mid - located_before, 2);
+    let (out, spec) = run("locate_rtol", &rc, "regime_jump.esm");
+    let (located_after, _, iterates_after) = locate_stats();
+    let iterates_rtol = iterates_after - iterates_mid;
+    assert_eq!(located_after - located_mid, 2);
+    assert!(
+        iterates_rtol < iterates_default,
+        "{iterates_rtol} iterates with locate_rtol, {iterates_default} without"
+    );
+    for (c, (&xi, &k)) in last(&out, &spec, "Box.x").iter().zip(&K).enumerate() {
+        let ts = (1.0 / XC).ln() / k;
+        let exact = XC * (-k * (T - ts) / 2.0).exp();
+        // The switch within 1e-3 · 0.5 of its time, at a rate of change of
+        // k·x at most across it.
+        assert!(
+            (xi - exact).abs() <= 1e-3 * 0.5 * k,
+            "cell {c}: x {xi} vs {exact}"
+        );
+    }
 
     event_error_is_controlled_after_a_cancelling_trial();
     whole_substep_past_the_switch_at_the_pre_switch_check();

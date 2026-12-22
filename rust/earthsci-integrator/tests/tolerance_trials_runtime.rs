@@ -102,6 +102,49 @@ fn hold_is_planned_as_a_held_input() {
     assert_eq!(p["operators"]["dyn"]["held"], json!(["Box.on"]));
 }
 
+/// `tolerance.reuse_jacobian: "trial"` (D273) and `tolerance.locate_rtol`
+/// (D274) are planned as given, and a runtime refuses other values.
+#[test]
+fn trial_jacobian_and_locate_rtol_are_planned_as_given() {
+    let (mut rc, model) = inputs("hold");
+    let tol = &mut rc["schedule"]["sequence"][0]["tolerance"];
+    tol["reuse_jacobian"] = json!("trial");
+    tol["locate_rtol"] = json!(0.5);
+    let dir = scratch(&["trial_planned"]);
+    let path = write_inputs(&dir.join("src"), rc, &model);
+    let out = dir.join("plan");
+    let _ = std::fs::remove_dir_all(&out);
+    plan(&path, &Options::default(), &AstDiffBands)
+        .and_then(|p| p.write(&out))
+        .unwrap();
+    let mut p: Value =
+        serde_json::from_slice(&std::fs::read(out.join("plan.json")).unwrap()).unwrap();
+    let sub = &p["schedule"]["sequence"][0]["tolerance"];
+    assert_eq!(sub["reuse_jacobian"], json!("trial"), "{sub}");
+    assert_eq!(sub["locate_rtol"], json!(0.5), "{sub}");
+    assert!(load_plan::<f64>(&out)
+        .and_then(|lp| RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None))
+        .is_ok());
+    for (key, value) in [
+        ("reuse_jacobian", json!("start")),
+        ("locate_rtol", json!(0)),
+        ("locate_rtol", json!(-1.0)),
+    ] {
+        let saved = p["schedule"]["sequence"][0]["tolerance"][key].clone();
+        p["schedule"]["sequence"][0]["tolerance"][key] = value.clone();
+        std::fs::write(out.join("plan.json"), serde_json::to_vec(&p).unwrap()).unwrap();
+        let err = load_plan::<f64>(&out)
+            .and_then(|lp| RunSpec::<f64>::with_problem(lp.problem, &lp.run_config, lp.tspan, None))
+            .err()
+            .unwrap_or_else(|| panic!("{key} {value}: expected a refusal"));
+        assert!(
+            err.to_string().contains(&format!("tolerance.{key}")),
+            "{key} {value}: {err}"
+        );
+        p["schedule"]["sequence"][0]["tolerance"][key] = saved;
+    }
+}
+
 /// A hold entry that is not an observed, or that no leaf of the child
 /// reads, is refused at the entry (rule 23).
 #[test]
