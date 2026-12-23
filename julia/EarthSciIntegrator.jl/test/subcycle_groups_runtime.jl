@@ -406,7 +406,7 @@ end
     end
 end
 
-@testset "a document the leaf's method never evaluates is not a reader (D285)" begin
+@testset "a document the leaf's method never evaluates is not a reader (D287)" begin
     index(x, i) = Dict("op" => "index", "args" => Any[x, i])
     """Replace each `H[i]` below `x` by `H[min(i + 1, 4)]`; the number replaced."""
     function shift_reads!(x, name)

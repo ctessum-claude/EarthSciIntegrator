@@ -551,7 +551,7 @@ mutable struct HeldInputs
     initial::Union{Nothing, Vector{Vector{Float64}}}
     split::Union{Nothing, SplitSamples}
     readers::Vector{Tuple{PlanDocument, Vector{Vector{Int}}}}
-    # The held slots of the documents no leaf's method evaluates (D285): a
+    # The held slots of the documents no leaf's method evaluates (D287): a
     # group's sample does not cover what they read.
     unread::Vector{Vector{Vector{Int}}}
 end
@@ -569,7 +569,7 @@ end
 """
 `d` with the held states of `h` (§5.4.1): each held observed's slots in `d`.
 `d` counts as a reader of `h` unless no leaf's method evaluates it
-(`evaluated = false`, spec/methods.md §18.5, D285).
+(`evaluated = false`, spec/methods.md §18.5, D287).
 """
 function with_held(d::PlanDocument, h::HeldInputs, opname; names = h.names, evaluated = true)
     blocks = Dict{String, Vector{Int}}(String(b.name) => collect(Int, b.shape) for b in EarthSciAST.state_layout(d.prog))
@@ -3731,7 +3731,7 @@ bitwise_same(a, b) = length(a) == length(b) && all(i -> reinterpret(UInt64, a[i]
 """
 The operators whose Jacobian document, and whose time-derivative document,
 the method of some node of the schedule may evaluate (spec/methods.md §18.5,
-D285). An explicit method and the Theta method at θ = 0 evaluate neither, an
+D287). An explicit method and the Theta method at θ = 0 evaluate neither, an
 IMEX step only the implicit part's Jacobian, and only a Rosenbrock method the
 time derivative. Any other node counts as evaluating both.
 """

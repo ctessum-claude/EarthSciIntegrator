@@ -30,7 +30,7 @@ mutable struct _ProfileDoc
     served::Int
     seconds::Float64
     in_groups::Int                    # of `evaluations`, those over the whole domain inside a group
-    reason::Union{Nothing, String}    # why (D285)
+    reason::Union{Nothing, String}    # why (D287)
 end
 
 struct _ProfileLayout

@@ -668,7 +668,7 @@ end
 """
 Why document `d`, about to be evaluated over the whole domain, is not
 evaluated at the group's cells; `nothing` outside a group. Warns the first
-time for each document of the subcycle (spec/methods.md §18.5, D285).
+time for each document of the subcycle (spec/methods.md §18.5, D287).
 """
 function group_refusal(d::PlanDocument)
     gc = get(task_local_storage(), :esi_group_cells, nothing)
