@@ -53,8 +53,12 @@ function restrict_info(info::AlgebraicInfo, keep::Set{Int})
     sel = findall(in(keep), info.dofs)
     pos = zeros(Int, length(info.dofs))
     pos[sel] = 1:length(sel)
-    blocks = info.blocks === nothing ? nothing :
-        filter!(!isempty, [Int[pos[i] for i in b if pos[i] > 0] for b in info.blocks])
+    blocks, block_cells = nothing, nothing
+    if info.blocks !== nothing
+        blocks = [Int[pos[i] for i in b if pos[i] > 0] for b in info.blocks]
+        kept = findall(!isempty, blocks)
+        blocks, block_cells = blocks[kept], restrict_block_cells(info.block_cells, kept)
+    end
     F = info.frozen
     if F isa FrozenDocs && !isempty(F.points)
         pts = NTuple{3, Int}[(s, pos[r], pos[c]) for (s, r, c) in F.points if pos[r] > 0 && pos[c] > 0]
@@ -62,7 +66,7 @@ function restrict_info(info::AlgebraicInfo, keep::Set{Int})
     end
     return AlgebraicInfo(
         info.dofs[sel], info.names[sel], info.lower[sel], info.upper[sel], F, blocks, info.doc, info.extents,
-        info.vjp, info.fvjp, element_offsets(info)[sel], keep, info.independent, info.arrays
+        info.vjp, info.fvjp, element_offsets(info)[sel], keep, info.independent, info.arrays, block_cells
     )
 end
 
