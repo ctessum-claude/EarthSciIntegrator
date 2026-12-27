@@ -8213,6 +8213,9 @@ pub(crate) struct PlannedFrozen {
 struct CellElements {
     by_cell: HashMap<Vec<i32>, Vec<(usize, usize)>>,
     whole: Vec<usize>,
+    /// Per cell, where a lane's results hold those elements, found the first
+    /// time a shared call has served the cell.
+    places: Mutex<HashMap<Vec<i32>, Arc<wide::Places>>>,
 }
 
 /// Per frozen observed, the cell of each element; `None` for one that lacks
@@ -8264,6 +8267,16 @@ impl PlannedFrozen {
             .as_ref()
             .map(|(sets, _)| self.cell_elements(sets))
             .filter(|by| by.whole.is_empty());
+        // A lane's results go to the buffers as they are, with no copy in the
+        // whole-domain layout between.
+        let direct = match (&at, &by) {
+            (Some((_, cells)), Some(by)) => self.served_elements(cells, by, vals),
+            _ => false,
+        };
+        if direct && !cfg!(debug_assertions) {
+            return Ok(at_cells);
+        }
+        let quick = direct.then(|| std::mem::take(vals));
         self.eval_by(x, p, t, |du| match (&at, &by) {
             (Some((sets, cells)), Some(by)) => {
                 if !matches!(vals, Buffers::Cells(_)) {
@@ -8296,7 +8309,44 @@ impl PlannedFrozen {
                 }
             }
         })?;
+        if let Some(quick) = quick {
+            assert!(
+                quick.same_bits(vals),
+                "{}: not a lane's results",
+                self.resid.label
+            );
+        }
         Ok(at_cells)
+    }
+
+    /// The elements `by` has of the cell `cell`, from the shared call that
+    /// has served the document there; `false` when none has.
+    fn served_elements(
+        &self,
+        cell: &[i32],
+        by: &CellElements,
+        vals: &mut crate::handed::Buffers,
+    ) -> bool {
+        use crate::handed::Buffers;
+
+        let doc = self.observeds.as_ref().unwrap_or(&self.resid);
+        let Some(elements) = by.by_cell.get(cell) else {
+            return false;
+        };
+        let slots = || elements.iter().map(|&(m, e)| self.fslots[m][e]);
+        wide::served_places(doc, cell, &by.places, slots, |from| {
+            if !matches!(vals, Buffers::Cells(_)) {
+                *vals = Buffers::Cells(Vec::new());
+            }
+            let Buffers::Cells(active) = vals else {
+                unreachable!()
+            };
+            active.resize_with(self.fslots.len(), Vec::new);
+            active.iter_mut().for_each(Vec::clear);
+            for (&(m, e), v) in elements.iter().zip(from) {
+                active[m].push((e, v));
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9270,8 +9320,12 @@ impl crate::algebraic::RelaxCells for PlannedRelaxCells {
             return Ok(None);
         };
         let read = |j| read_frozen_state(&self.fromf, j, |i| x[i]);
+        let mut requests = doc.requests(&lanes, read, p, t, &self.cells)?;
+        for (r, s) in requests.iter_mut().zip(slots.iter()) {
+            r.fix(&s.moves);
+        }
         Ok(Some(crate::algebraic::RelaxColumns {
-            requests: doc.requests(&lanes, read, p, t, &self.cells)?,
+            requests,
             lanes,
             slots: Arc::clone(slots),
         }))
@@ -9342,6 +9396,7 @@ impl PlannedRelaxCells {
                 for &(m, e, off) in &self.frozen_at[c] {
                     s.frozen.push((m, e, *outputs.get(&off)?));
                 }
+                s.moves = s.unknowns.iter().map(|&(at, _)| at).collect();
                 Some(s)
             })
             .collect()
@@ -11053,8 +11108,52 @@ mod tests {
         assert_eq!(builds(NodeRounds::Off), 0);
         use std::sync::atomic::Ordering::Relaxed;
         let before = crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed);
+        crate::lanes::FIXED_COPIES.set((0, 0));
         assert_eq!(builds(NodeRounds::Direct), 0);
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
+        // A lane is given a solve's fixed inputs once, not at every pass.
+        let (given, held) = crate::lanes::FIXED_COPIES.get();
+        assert!(given > 0 && held > given, "{given} given, {held} held");
+    }
+
+    #[test]
+    fn a_lane_is_given_only_the_states_the_document_reads() {
+        let state = json!({"type": "unknown", "shape": ["cell"], "default": 0.0});
+        let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
+        let source = json!({
+            "esm": "2.4.0", "metadata": {"name": "read-states"},
+            "index_sets": {"cell": {"kind": "interval", "size": 3}},
+            "models": {"Z": {
+                "variables": {"x": state, "y": state},
+                "equations": [
+                    rate("Z.x", json!({"op": "*", "args": [2.0, "Z.x"]})),
+                    rate("Z.y", json!({"op": "+", "args": [1.0, "Z.x"]}))
+                ]
+            }}
+        });
+        let (_, prog) = build_input(
+            "read-states.esm",
+            ProblemInput::Json(&source),
+            (0.0, 1.0),
+            RuntimeArrayParameters::None,
+            None,
+            &test_builds(),
+        )
+        .unwrap();
+        let doc = Document::new(
+            prog,
+            &Dofs::from_shapes([("Z.x".into(), vec![3]), ("Z.y".into(), vec![3])]),
+            &[],
+            &BTreeMap::new(),
+            Arc::new(ForcingTimeline::empty(0.0)),
+        )
+        .unwrap();
+        let lanes = crate::lanes::CellLanes::new(&doc, &["cell".to_string()]).unwrap();
+        // Of the cell's two states it reads one and writes both.
+        let (inputs, outputs) = lanes.positions(&[2]);
+        assert_eq!((inputs.len(), outputs.len()), (1, 2));
+        let (x, _) = doc.prog.block_range("Z.x").unwrap();
+        assert!(inputs.contains_key(&(x + 1)));
     }
 
     #[test]

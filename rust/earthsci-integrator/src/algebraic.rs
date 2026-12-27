@@ -4783,6 +4783,8 @@ enum RelaxSaved {
 pub(crate) struct ColumnSlots {
     /// `(position in the column, unknown)`.
     pub(crate) unknowns: Vec<(usize, usize)>,
+    /// Those positions, which alone change from pass to pass.
+    pub(crate) moves: Arc<[usize]>,
     /// `(unknown, element of the result)`.
     pub(crate) residual: Vec<(usize, usize)>,
     /// `(frozen observed, its element, element of the result)`.
