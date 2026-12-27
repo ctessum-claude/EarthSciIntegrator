@@ -163,6 +163,8 @@ fn models() -> [Value; 3] {
 #[test]
 fn every_number_of_places_gives_each_group_alone() {
     let _counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let counted = || [&OWN_PARAMETER_LANES, &LANES_DIFFERED].map(|n| n.load(Ordering::Relaxed));
+    let start = counted();
     let [model, stepped, binned] = models();
     let cases = [
         ("own", json!(true), json!(false), false, false, false),
@@ -294,9 +296,10 @@ fn every_number_of_places_gives_each_group_alone() {
         }
         // A call that fails where none of its lanes fails alone ends the run.
         if bound {
-            assert!(OWN_PARAMETER_LANES.load(Ordering::Relaxed) > 2, "{name}");
+            let now = counted();
+            assert!(now[0] > start[0] + 2, "{name}");
             // They hold their lengths, in which alone they differ.
-            assert_eq!(LANES_DIFFERED.load(Ordering::Relaxed), 0, "{name}");
+            assert_eq!(now[1], start[1], "{name}");
             spec.set_node_rounds(NodeRounds::Direct);
             spec.set_lanes(CELLS);
             spec.set_threads(1);
