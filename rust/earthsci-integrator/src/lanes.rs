@@ -1345,12 +1345,14 @@ impl Batcher {
 }
 
 /// Serves the evaluations `pending` (each a lane's request), one
-/// lane-program call per document, forcing set and parameter vector, each
-/// lane at its own time (U19); returns each request's output column, or why
-/// its evaluation failed, in `pending`'s order. Groups are in order of their
-/// first request and requests in lane order, so which lanes share a call is
-/// the same whoever serves them; a lane's value depends only on its own
-/// request either way (spec/partitioning.md §3.1 rules 4 and 5).
+/// lane-program call per document, forcing set and parameter vector, or for
+/// lanes of several columns whose differences the document's programs hold
+/// ([`CellLanes::share`]), each lane at its own time (U19); returns each
+/// request's output column, or why its evaluation failed, in `pending`'s
+/// order. Groups are in order of their first request and requests in lane
+/// order, so which lanes share a call is the same whoever serves them; a
+/// lane's value depends only on its own request either way (spec/
+/// partitioning.md §3.1 rules 4 and 5).
 fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>> {
     let mut order: Vec<usize> = (0..pending.len()).collect();
     order.sort_by_key(|&k| pending[k].0);
@@ -1359,7 +1361,11 @@ fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>
         let r = &pending[k].1;
         let same = |g: &Vec<usize>| {
             let q = &pending[g[0]].1;
-            q.target.same_document(&r.target) && q.shares_call(r)
+            q.target.same_document(&r.target)
+                && match &q.target {
+                    Target::Leaf { .. } => q.shares_call(r),
+                    Target::Cells { lanes, .. } => lanes.share(q, r),
+                }
         };
         match groups.iter_mut().find(|g| same(g)) {
             Some(g) => g.push(k),
@@ -1376,7 +1382,10 @@ fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>
         let reqs: Vec<&Request> = g.iter().map(|&k| &pending[k].1).collect();
         let res = match &first.target {
             Target::Leaf { ops, doc, .. } => ops.doc(*doc).eval_requests(&reqs),
-            Target::Cells { lanes, .. } => lanes.eval_requests(&reqs),
+            Target::Cells { lanes, .. } if reqs.iter().all(|r| r.shares_call(first)) => {
+                lanes.eval_requests(&reqs)
+            }
+            Target::Cells { lanes, .. } => lanes.eval_columns(&reqs),
         };
         for (&k, col) in g.iter().zip(res) {
             out[k] = Some(col);
@@ -2464,6 +2473,19 @@ impl CellLanes {
             .get()
             .and_then(Option::as_ref)
             .expect("the first size is built with the programs")
+    }
+
+    /// The columns [`Self::eval_strict`] gives for `reqs`.
+    fn eval_columns(&self, reqs: &[&Request]) -> Vec<Result<Vec<f64>, String>> {
+        let mut out: Vec<_> = reqs.iter().map(|_| Err(String::new())).collect();
+        self.eval_strict(reqs, reqs.len(), &mut |l, column| {
+            out[l] = match column {
+                Ok((du, stride, lane)) => Ok(du[lane..].iter().step_by(stride).copied().collect()),
+                Err(f) if f.alone => Err(f.text),
+                Err(f) => Err(shared_call_fault("an evaluation of a leaf", &f.text)),
+            };
+        });
+        out
     }
 
     /// Serves `reqs` (one document, one forcing set, equal parameters) in

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "schedule_direct.rs"]
 mod direct;
 pub use direct::direct_served;
+use direct::LaneDone;
 pub(super) use direct::{direct_batch, BatchColumn};
 
 impl<T: Scalar> Exec<'_, '_, T> {
@@ -103,33 +104,37 @@ struct Lane {
 }
 
 /// Runs the groups `batch` of a grouped subcycle over `[t0, t1]` as one
-/// lock-step batch on the calling thread, each from the state `u0` and the
-/// persistent state `persist0`; `leaves` is each group's leaf
-/// ([`Exec::lockstep_leaves`]) and `spec` the subcycle's limits. `model`
-/// is the thread's copy of `u0`, which every lane shares: a lane keeps
-/// only its own values (at its leaf's DOFs, the group's written DOFs) and
-/// places them in `model` for the length of a call, which puts back what
-/// was there, so `model` is `u0` again when the batch ends. Returns each
-/// group's run as D208's threads leave it, with its attempts. A group
-/// after the first failed one (`first_failed`, shared with the other
-/// batches) stops at its next substep or never starts, as on D208's
-/// threads.
+/// lock-step batch on the calling thread, each a column of `columns` and a
+/// group, from its column's state `u0` and persistent state; `leaves` is each
+/// group's leaf ([`Exec::lockstep_leaves`]) and `spec` the subcycle's limits.
+/// A column's `model` is the thread's copy of its `u0`, which its lanes share:
+/// a lane keeps only its own values (at its leaf's DOFs, the group's written
+/// DOFs) and places them in `model` for the length of a call, which puts back
+/// what was there, so `model` is `u0` again when the batch ends. A lane has its
+/// own step length, error norm and controller. Returns each group's run as
+/// D208's threads leave it, with its attempts. A group after its column's first
+/// failed one (`first_failed`, shared with the other batches) stops at its next
+/// substep or never starts, as on D208's threads.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn batch<'m, T: Scalar>(
-    seed: &'m ExecSeed<'m, T>,
+pub(super) fn batch<T: Scalar>(
+    columns: &mut [BatchColumn<'_, T>],
     groups: &[GroupRun],
     leaves: &[(String, usize)],
-    batch: &[usize],
+    batch: &[(usize, usize)],
     sets: &Arc<[String]>,
     spec: &LimitSpec,
-    u0: &[T],
-    model: &'m RefCell<&'m mut [T]>,
-    persist0: &[LeafPersist],
     t0: f64,
     t1: f64,
-    first_failed: &'m AtomicUsize,
-) -> Vec<(usize, GroupDone<T>, u64)> {
-    let sched = seed.sched;
+) -> Vec<LaneDone<T>> {
+    let Some(sched) = columns.first().map(|c| c.seed.sched) else {
+        return Vec::new();
+    };
+    let (models, columns): (Vec<_>, Vec<_>) = (columns.iter_mut())
+        .map(|c| {
+            let of = (c.seed, c.u0, c.persist, c.first_failed);
+            (RefCell::new(&mut *c.model), of)
+        })
+        .unzip();
     let nl = batch.len();
     // Each lane's values at its group's written DOFs, which are its
     // leaf's (lockstep_leaves), and its leaf's persistent state.
@@ -137,7 +142,8 @@ pub(super) fn batch<'m, T: Scalar>(
     let mut pps = Vec::with_capacity(nl);
     let mut lanes: Vec<Lane> = Vec::with_capacity(nl);
     let mut skipped = vec![false; nl];
-    for (l, &g) in batch.iter().enumerate() {
+    for (l, &(c, g)) in batch.iter().enumerate() {
+        let (_, u0, persist0, first_failed) = columns[c];
         // Work is ordered by cost, so a later batch can still hold an
         // earlier group. Skip only the groups after the first failure.
         skipped[l] = first_failed.load(Ordering::Relaxed) < g;
@@ -166,13 +172,16 @@ pub(super) fn batch<'m, T: Scalar>(
     let mut execs: Vec<Exec<'_, '_, T>> = pps
         .iter_mut()
         .zip(batch)
-        .map(|(pp, &g)| seed.exec(std::slice::from_mut(pp), Some((first_failed, g))))
+        .map(|(pp, &(c, g))| {
+            let (seed, _, _, first_failed) = columns[c];
+            seed.exec(std::slice::from_mut(pp), Some((first_failed, g)))
+        })
         .collect();
     let mut runs: Vec<Option<LaneLeaf<'_, T>>> = (0..nl).map(|_| None).collect();
     let scope =
-        |l: usize| crate::planned::CellScope::enter(sets.clone(), groups[batch[l]].cells.clone());
-    let fail = |lane: &mut Lane, e: Error| {
-        first_failed.fetch_min(lane.g, Ordering::Relaxed);
+        |l: usize| crate::planned::CellScope::enter(sets.clone(), groups[batch[l].1].cells.clone());
+    let fail = |c: usize, lane: &mut Lane, e: Error| {
+        columns[c].3.fetch_min(lane.g, Ordering::Relaxed);
         lane.res = Some(Err(e));
     };
     loop {
@@ -189,6 +198,8 @@ pub(super) fn batch<'m, T: Scalar>(
             }
             let ex = &mut execs[l];
             let (id, idx) = &leaves[lane.g];
+            let c = batch[l].0;
+            let (model, seed) = (&models[c], columns[c].0);
             let _s = scope(l);
             let writes = groups[lane.g].writes.as_deref().expect("checked");
             let started = (|| {
@@ -228,7 +239,7 @@ pub(super) fn batch<'m, T: Scalar>(
                     lane.path = path;
                     runs[l] = Some(run);
                 }
-                Err(e) => fail(lane, e),
+                Err(e) => fail(c, lane, e),
             }
         }
         if lanes.iter().all(|l| l.res.is_some()) {
@@ -255,7 +266,7 @@ pub(super) fn batch<'m, T: Scalar>(
                             lane.a = lane.b;
                             lane.progress.substeps += 1;
                         }
-                        Err(e) => fail(lane, e),
+                        Err(e) => fail(batch[l].0, lane, e),
                     }
                 }
             }
@@ -283,12 +294,12 @@ pub(super) fn batch<'m, T: Scalar>(
         .into_iter()
         .zip(execs)
         .zip(owns)
-        .zip(skipped)
-        .filter(|(_, skipped)| !skipped)
-        .map(|(((lane, ex), values), _)| {
+        .zip(skipped.into_iter().zip(batch))
+        .filter(|(_, (skipped, _))| !skipped)
+        .map(|(((lane, ex), values), (_, &(c, g)))| {
             let persist = std::mem::replace(&mut ex.persist[0], LeafPersist::new(None));
             let done = ex.group_done(lane.res.expect("every lane ended"), values, vec![persist]);
-            (lane.g, done, lane.attempts + 1)
+            (c, g, done, lane.attempts + 1)
         })
         .collect()
 }

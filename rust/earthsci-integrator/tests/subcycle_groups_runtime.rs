@@ -1277,6 +1277,133 @@ fn lockstep_lanes_match_groups_alone() {
     );
 }
 
+/// The levels of several columns of a lifted run are lanes of one batch of an
+/// adaptive leaf (D232), the columns' rates unlike: the run has the bits, the
+/// steps and the rejections of each column run alone with every group alone.
+/// A lane keeps its own step length and error norm, so the same level of two
+/// columns rejects different attempts. Calls hold more lanes than a column has
+/// groups, and a shared call that fails is an error of the run.
+#[test]
+fn leaves_of_several_columns_share_calls() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    use earthsci_integrator::lanes::GROUP_CALL_OBSERVER;
+    use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
+    use std::sync::atomic::Ordering::Relaxed;
+    thread_local! {
+        static WIDEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    const X: usize = 4;
+    const N: usize = 10;
+    let kpp = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "dt_scope": "global"});
+    let pi = json!({"reltol": 1e-4, "abstol": 1e-8, "dt_scope": "global"});
+    let max = json!({"max": 1.5});
+    let own = json!({"name": "lim", "expr": {"op": "/", "args": [40, "Box.r"]}});
+    let rates: Vec<Vec<f64>> = (0..X)
+        .map(|x| {
+            (lockstep_rates(N).iter())
+                .map(|r| r * 1.7f64.powi(x as i32))
+                .collect()
+        })
+        .collect();
+    for (case, alg, control, limit) in [
+        ("kpp_max", "KPP_Rodas3", kpp.clone(), max.clone()),
+        ("kpp_own", "KPP_Rodas3", kpp, own),
+        ("rodas4_max", "Rodas4", pi, max),
+    ] {
+        // Each column as a run of its own, for its groups' steps.
+        let counts: Vec<Vec<(u64, u64)>> = (rates.iter().enumerate())
+            .map(|(x, r)| {
+                let test = format!("lockstep_columns_{case}_{x}");
+                let path = lockstep_inputs(&test, r, alg, control.clone(), limit.clone());
+                let dir = scratch(&["lockstep_columns", case, &x.to_string()]);
+                let run = try_run_batches(&path, &dir, 1, Some(1), false).0;
+                leaf_counts(&run.unwrap_or_else(|e| panic!("{case}: {e}")))
+            })
+            .collect();
+        assert!(
+            (counts[0].iter().zip(&counts[X - 1])).any(|(a, b)| a.1 != b.1),
+            "{case}: the columns reject alike: {counts:?}"
+        );
+        let test = format!("lockstep_columns_{case}");
+        let path = lockstep_inputs(&test, &rates[0], alg, control, limit);
+        let dir = path.parent().unwrap();
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+        };
+        let mut column = read("model.esm");
+        column.as_object_mut().unwrap().remove("solver");
+        let mut sets = column["index_sets"].clone();
+        sets["x"] = json!({"kind": "interval", "size": X});
+        let host = json!({
+            "esm": "2.6.0", "metadata": {"name": "Host"}, "index_sets": sets,
+            "models": {
+                "Box": {"ref": "./column.esm", "model": "Box", "lift_over": ["x"]},
+                "Surface": {"variables": {"r": {"type": "parameter", "shape": ["x", "cell"],
+                    "default": rates}}, "equations": []}
+            },
+            "coupling": [{"type": "variable_map", "transform": "param_to_var",
+                "from": "Surface.r", "to": "Box.r"}]
+        });
+        let mut rc = read("run.json");
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["model"] = json!("host.esm");
+        rc["lifts"] = json!("recorded");
+        rc["time"] = json!({"start": 0, "duration": 8});
+        for (name, v) in [
+            ("column.esm", &column),
+            ("host.esm", &host),
+            ("lifted.json", &rc),
+        ] {
+            std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+        }
+        let files = plan(&dir.join("lifted.json"), &Options::default(), &AstDiffBands)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .files()
+            .unwrap();
+        let arrays = ["Box.r".to_string()];
+        let loaded =
+            load_lifted_plan_files_with_array_inputs::<f64>(&files, &Default::default(), &arrays)
+                .unwrap();
+        let mut spec = LiftedSpec::new(loaded, None).unwrap();
+        let result = |spec: &LiftedSpec<f64>| {
+            let run = spec.forward().unwrap_or_else(|e| panic!("{case}: {e}"));
+            let bits: Vec<Vec<u64>> = (run.outputs.iter())
+                .map(|(_, u)| u.iter().map(|x| x.to_bits()).collect())
+                .collect();
+            (bits, run.accepted, run.rejected, run.rhs_calls)
+        };
+        spec.spec.set_lanes(1);
+        let alone = result(&spec);
+        let sum = |f: fn(&(u64, u64)) -> u64| -> u64 { counts.iter().flatten().map(f).sum() };
+        assert_eq!((alone.1, alone.2), (sum(|c| c.0), sum(|c| c.1)), "{case}");
+        spec.spec.set_lanes(64);
+        spec.spec.set_min_lockstep_lanes(2);
+        for chunk in [1, 3, X] {
+            spec.set_chunk(chunk);
+            WIDEST.set(0);
+            GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
+                WIDEST.set(WIDEST.get().max(width));
+            }));
+            let run = result(&spec);
+            GROUP_CALL_OBSERVER.set(None);
+            assert_eq!(run, alone, "{case}, {chunk} columns");
+            let widest = WIDEST.get();
+            assert_eq!(
+                widest,
+                chunk * N,
+                "{case}, {chunk} columns: the widest call"
+            );
+        }
+        // The shared call is at fault, not a lane: an error of the run.
+        earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+        let refused = spec.forward().map(|_| ());
+        earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+        let e = refused.expect_err("the shared call failed").to_string();
+        assert!(e.contains("succeeded alone"), "{case}: {e}");
+    }
+}
+
 /// The sizes of the calls that serve lanes together change no bit, padded
 /// calls (every size but 1) included.
 #[test]
