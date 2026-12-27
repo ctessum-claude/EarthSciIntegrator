@@ -90,11 +90,11 @@ function method_step(leaf::LeafNode, f!, p, u, t, h, k1, adaptive::Bool, hist = 
 end
 
 # The switched operator and linear solver are fixed across attempts in a leaf.
-function forward_attempt(ctx, leaf, fsw, p, u, t, h, k1, adaptive, hist, sw, estimate, workspace, end_value::Bool = true)
+function forward_attempt(ctx, leaf, fsw, p, u, t, h, k1, adaptive, hist, sw, estimate, workspace, end_value::Bool = true, kept = nothing)
     prev = set_step_start!(t)
     try
         if ctx isa RosenbrockContext
-            return rosenbrock_step(leaf.method, ctx, u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace, end_value)
+            return rosenbrock_step(leaf.method, ctx, u, p, t, h, k1, adaptive, leaf.tol; ψ = leaf.ψ, estimate, workspace, end_value, kept)
         end
         return method_step(leaf, fsw(p), p, u, t, h, k1, adaptive, hist, sw; estimate, workspace, end_value)
     finally
@@ -256,6 +256,12 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
     # accepted (after any clip); it resets with every invocation and after a
     # skipped tiny stop step.
     hist = nothing
+    # A Jacobian formed at (u, t) serves the attempt after a rejection too,
+    # unless a parameter is bound to the attempt's own size. Not with switching
+    # surfaces, whose crossings are located by further steps, nor within a
+    # trial, which has its own reuse.
+    kept = ctx isa RosenbrockContext && adaptive && sw === nothing && !leaf_bound && _trial_reuse(u) === nothing ?
+        KeptJacobian(false, nothing) : nothing
     istop = 1
     while true
         # Record states at interior stops already reached.
@@ -303,6 +309,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
             t = ts
             fsal = nothing
             hist = nothing
+            kept === nothing || (kept.held = false)
             prev_accepted = true
             continue
         end
@@ -311,7 +318,9 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
         k1 = (reuse_stage && fsal !== nothing && (!leaf_bound || fsal_h == h)) ? fsal : nothing
         freeze!(leaf.ops, u, pp, t, h)
         begin_attempt!(leaf.tol)
-        res = forward_attempt(ctx, leaf, fsw, pp, u, t, h, k1, adaptive, hist, sw, adaptive, workspace, end_value)
+        res = forward_attempt(ctx, leaf, fsw, pp, u, t, h, k1, adaptive, hist, sw, adaptive, workspace, end_value, kept)
+        # Until the step is accepted, below.
+        kept === nothing || (kept.held = true)
         nf += res.nf
         # A shard unit's re-sharding signal (spec/partitioning.md §6.2): the
         # ratios of the attempt's error estimate, when it has a finite one.
@@ -373,6 +382,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
                 hctrl = propose(hhat, tnew, dtmin, dtmax)
             else
                 hctrl = if res.singular
+                    _profile_leaf_count(:singular)
                     controller_rejection_size(cs, leaf.controller, cc, h, tab)
                 else
                     controller_reject(cs, leaf.controller, cc, h, tab)
@@ -419,6 +429,7 @@ function _leaf_forward(leaf, cs, u0, p, ta, tb, path, Δmacro, stops, held, work
             changed && (fsal = nothing)
         end
         t = tnew
+        kept === nothing || (kept.held = false)
         prev_accepted = true
     end
     adaptive && (cs.h = hctrl)
