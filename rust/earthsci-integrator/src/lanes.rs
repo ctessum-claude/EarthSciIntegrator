@@ -636,6 +636,14 @@ impl Inputs {
 }
 
 impl Request {
+    /// The programs it is a lane of, when its document is at one cell.
+    pub(crate) fn lanes(&self) -> Option<Arc<CellLanes>> {
+        match &self.target {
+            Target::Cells { lanes, .. } => Some(Arc::clone(lanes)),
+            Target::Leaf { .. } => None,
+        }
+    }
+
     /// Whether two requests of one document can be lanes of one call: the
     /// same forcing set and the same values, bit for bit, of the parameters
     /// the document reads. Every document of a plan declares the parameters
@@ -2605,6 +2613,16 @@ pub(crate) fn round_own() -> Vec<usize> {
     ROUND.with(|r| r.borrow().as_ref().map_or(Vec::new(), |st| st.own.clone()))
 }
 
+/// The evaluations `f` makes as requests, none of them made: what `f`
+/// computes from their results is to be thrown away. Not inside a [`round`].
+pub(crate) fn collect(f: impl FnOnce()) -> Vec<Request> {
+    let mut left = Vec::new();
+    let mut f = Some(f);
+    // A round's first pass alone.
+    first_pass(&[0], None, |_| (f.take().expect("one lane"))(), &mut left);
+    left.into_iter().map(|(_, r)| r).collect()
+}
+
 /// Ends the calling thread's round, however its code ends.
 struct EndRound;
 
@@ -2618,14 +2636,13 @@ fn set_round_lane(l: usize) {
     ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
 }
 
-/// `serve` serves the requests of the round, each with its lane.
-fn round_served(
+/// Begins a round and runs its first pass: the requests go to `pending`.
+fn first_pass(
     lanes: &[usize],
-    serve: impl FnOnce(&[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>,
     direct: Option<Vec<usize>>,
     mut f: impl FnMut(usize),
-) {
-    crate::profile::round(lanes.len());
+    pending: &mut Vec<(usize, Request)>,
+) -> EndRound {
     let n = lanes.iter().max().map_or(0, |&l| l + 1);
     ROUND.with(|r| {
         let mut r = r.borrow_mut();
@@ -2639,13 +2656,28 @@ fn round_served(
             served: (0..n).map(|_| std::collections::VecDeque::new()).collect(),
         });
     });
-    let _round = EndRound;
+    let round = EndRound;
     for &l in lanes {
         set_round_lane(l);
         f(l);
     }
-    let pending =
-        ROUND.with(|r| std::mem::take(&mut r.borrow_mut().as_mut().expect("a round").pending));
+    ROUND.with(|r| {
+        let mut r = r.borrow_mut();
+        pending.append(&mut r.as_mut().expect("a round").pending);
+    });
+    round
+}
+
+/// `serve` serves the requests of the round, each with its lane.
+fn round_served(
+    lanes: &[usize],
+    serve: impl FnOnce(&[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>,
+    direct: Option<Vec<usize>>,
+    mut f: impl FnMut(usize),
+) {
+    crate::profile::round(lanes.len());
+    let mut pending = Vec::new();
+    let _round = first_pass(lanes, direct, &mut f, &mut pending);
     let res = serve(&pending);
     ROUND.with(|r| {
         let mut r = r.borrow_mut();

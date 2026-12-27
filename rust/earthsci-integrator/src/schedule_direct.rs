@@ -444,11 +444,11 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                                 unreachable!("the groups' children are alike");
                             };
                             let p = params.unwrap_or(&ex.p);
-                            Ok(ex.start_solve(*idx, m, lane.a, p))
+                            ex.started = Some(ex.start_solve(*idx, m, lane.a, p));
+                            Ok(())
                         });
-                        match begun {
-                            Ok(begun) => run.execs[l].started = Some(begun),
-                            Err(e) => fail(&mut run, l, e),
+                        if let Err(e) = begun {
+                            fail(&mut run, l, e);
                         }
                     }
                     InvariantScope::offer(None);

@@ -1832,6 +1832,9 @@ pub struct SolveEntries {
     group_slices: Mutex<Option<CachedSliceBuckets>>,
     /// By (threads, part).
     parts: Mutex<HashMap<(usize, usize), PartEntries>>,
+    /// Where the columns of its evaluations at each block's cell hold what a
+    /// Newton attempt sets and reads.
+    columns: Mutex<Vec<Arc<crate::planned::SolveColumns>>>,
 }
 
 /// A team part's selections, one per operator.
@@ -1852,6 +1855,7 @@ impl SolveEntries {
             parts: Mutex::default(),
             scales: None,
             group_slices: Mutex::default(),
+            columns: Mutex::default(),
         }
     }
 
@@ -2262,6 +2266,58 @@ impl<T: Scalar> SolveResidual<'_, T> {
         })
     }
 
+    /// The evaluations of the residual and of its Jacobian at `z` as lanes,
+    /// at each of `cells`, else at the cell the solve runs at: per cell,
+    /// where their columns hold the unknowns and the results, and a request
+    /// of each. `None` when they cannot be lanes.
+    fn columns(
+        &self,
+        entries: &SolveEntries,
+        z: &[f64],
+        p: &[f64],
+        cells: Option<&BlockCells>,
+    ) -> Option<BlockColumns> {
+        let [op] = self.ops else { return None };
+        if T::NAME != "f64" || self.team.is_some() || !matches!(self.u, SolveState::InPlace(_)) {
+            return None;
+        }
+        let op = (op.as_any()?).downcast_ref::<crate::planned::PlannedOperator>()?;
+        let mut kept = entries.columns.lock().unwrap_or_else(|e| e.into_inner());
+        self.at_state(z, |x| {
+            let n = cells.map_or(1, |c| c.cells.len());
+            let mut out = BlockColumns {
+                blocks: Vec::with_capacity(n),
+                requests: std::array::from_fn(|_| Vec::with_capacity(n)),
+            };
+            for b in 0..n {
+                let _cell = cells.map(|c| {
+                    let cell = Arc::from(c.cells[b].as_slice());
+                    crate::planned::CellScope::enter(Arc::clone(&c.sets), cell)
+                });
+                let selection = &entries.whole[0];
+                let (columns, [g, a]) =
+                    op.solve_columns(self.dofs, selection, x, p, self.t, kept.get(b))?;
+                out.requests[0].push(g);
+                out.requests[1].push(a);
+                out.blocks.push(columns);
+            }
+            // One program of a document serves every block.
+            let docs = |k: usize| {
+                let first = &out.blocks[0].docs[k].lanes;
+                (out.blocks.iter()).all(|c| Arc::ptr_eq(&c.docs[k].lanes, first))
+            };
+            if !(docs(0) && docs(1)) {
+                return None;
+            }
+            let same =
+                kept.len() == n && (kept.iter().zip(&out.blocks)).all(|(a, b)| Arc::ptr_eq(a, b));
+            if !same {
+                kept.clone_from(&out.blocks);
+            }
+            Some(out)
+        })
+    }
+
     /// `G_z` over the unknowns, by position (the unknowns' DOFs ascending).
     pub fn gz(&self, z: &[f64], p: &[f64]) -> Entries {
         self.gz_with_entries(z, p, None)
@@ -2384,25 +2440,44 @@ impl Clone for Stage {
 
 /// A solve up to the passes of its first attempt, `job`, which
 /// [`relax_lanes`] makes with those of other solves.
-pub(crate) struct SolvePause {
+pub(crate) struct SolvePause<'s> {
     evals: Evals,
     bounds: BoxScale,
     /// Its invariant observeds' values, evaluated once for the invocation.
     invariants: Option<crate::planned::InvariantScope>,
-    job: Box<RelaxJob>,
+    job: Job<'s>,
+}
+
+/// The first attempt of a paused solve.
+enum Job<'s> {
+    Relax(Box<RelaxJob>),
+    Newton(Box<NewtonJob<'s>>),
 }
 
 /// A solve another call has begun ([`start_solve`]).
-pub(crate) enum SolveStart {
-    Paused(Box<SolvePause>),
+pub(crate) enum SolveStart<'s> {
+    Paused(Box<SolvePause<'s>>),
     /// It took no pass, or cannot hand its passes over, and ran to its end.
     Ended(Box<Result<SolveOutcome, Error>>),
 }
 
-impl SolveStart {
+impl<'s> SolveStart<'s> {
     pub(crate) fn job(&mut self) -> Option<&mut Box<RelaxJob>> {
         match self {
-            Self::Paused(p) => Some(&mut p.job),
+            Self::Paused(p) => match &mut p.job {
+                Job::Relax(job) => Some(job),
+                Job::Newton(_) => None,
+            },
+            Self::Ended(_) => None,
+        }
+    }
+
+    pub(crate) fn newton(&mut self) -> Option<&mut NewtonJob<'s>> {
+        match self {
+            Self::Paused(p) => match &mut p.job {
+                Job::Newton(job) => Some(job),
+                Job::Relax(_) => None,
+            },
             Self::Ended(_) => None,
         }
     }
@@ -2497,15 +2572,30 @@ impl Evals {
         if let Some(v) = self.at(z).and_then(|e| e.vals.clone()) {
             return Ok(v);
         }
-        let (v, g) = if let Some(held) = &self.held {
-            let residual = one_document(r, f).then_some(r.dofs);
-            r.read_state(z, |x| f.values_held(held, x, residual, p, r.t))?
-        } else if one_document(r, f) {
-            f.values_with_residual(&r.state_f64(z), p, r.t, r.dofs)?
-        } else {
-            (f.values(&r.state_f64(z), p, r.t)?, None)
+        let (v, g) = frozen_values(r, f, self.held.as_deref(), z, p)?;
+        self.keep(z, g, Some(Arc::clone(&v)));
+        Ok(v)
+    }
+
+    /// [`g`](Self::g) in an attempt.
+    async fn ask_g(&mut self, desk: &Desk, z: &[f64]) -> Vec<f64> {
+        if let Some(g) = self.at(z).and_then(|e| e.g.clone()) {
+            return g;
+        }
+        let g = desk.residual(z, None).await;
+        self.keep(z, Some(g.clone()), None);
+        g
+    }
+
+    /// [`vals`](Self::vals) in an attempt.
+    async fn ask_vals(&mut self, desk: &Desk, z: &[f64]) -> Result<Values, Error> {
+        if let Some(v) = self.at(z).and_then(|e| e.vals.clone()) {
+            return Ok(v);
+        }
+        let Answer::Values(a) = desk.get(z, Ask::Values(self.held.clone())).await else {
+            unreachable!("the answer is the ask's")
         };
-        let v = Arc::new(v);
+        let (v, g) = a.map_err(frozen_failed)?;
         self.keep(z, g, Some(Arc::clone(&v)));
         Ok(v)
     }
@@ -3291,7 +3381,6 @@ fn attempt<T: Scalar>(
     ev: &mut Evals,
     held_chord: HeldChord<'_>,
 ) -> Result<(Vec<f64>, bool, usize), Error> {
-    let fail = |e: String| Error::Run(format!("solve: the frozen documents: {e}"));
     // An attempt that goes on with its passes made was counted at its start.
     if ev.stage.made.is_none() {
         crate::profile::solve_count(crate::profile::Counter::Attempts, 1);
@@ -3299,11 +3388,278 @@ fn attempt<T: Scalar>(
     if m.kind == MethodKind::Relax {
         return relax_attempt(r, fz, bl, z0, p, m, l, h, last_pass, ev);
     }
+    let desk = Desk::default();
+    let whole = r.team.is_some();
+    let mut run = std::pin::pin!(iterate(
+        &desk, whole, entries, fz, bl, z0, m, l, h, omega, d, ev, held_chord,
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(end) = std::future::Future::poll(run.as_mut(), &mut cx) {
+            desk.keep_formed(held_chord);
+            return end;
+        }
+        desk.answer(|ask, z| evaluate(r, entries, fz, frelax, p, ask, z));
+    }
+}
+
+/// The cells of an evaluation, with their index sets ([`crate::planned::CellScope`]).
+type AtCells = (Arc<[String]>, Arc<[i32]>);
+
+/// An evaluation an attempt needs, at the unknowns [`Desk::z`].
+enum Ask {
+    /// `G`, at some cells or everywhere.
+    Residual(Option<AtCells>),
+    /// `G_z`, at some cells or everywhere.
+    Jacobian(Option<AtCells>),
+    /// The frozen observeds, held at the elements given.
+    Values(Option<Arc<HeldElements>>),
+    /// The Picard matrix, from the relaxed observeds of the last iteration.
+    Picard(Option<Vec<Vec<f64>>>, Option<Arc<HeldElements>>),
+}
+
+/// What an [`Ask`] gives.
+enum Answer {
+    Residual(Vec<f64>),
+    Jacobian(Entries),
+    /// With `G` where the document gives it.
+    Values(Result<(Values, Option<Vec<f64>>), String>),
+    Picard(Result<PicardMatrix, String>),
+}
+
+struct PicardMatrix {
+    entries: Entries,
+    /// What the relaxation adds to the residual.
+    shift: Option<Vec<f64>>,
+    relaxed: Option<Vec<Vec<f64>>>,
+}
+
+/// Where an attempt ([`iterate`]) leaves the evaluation it stopped at and
+/// finds its result: it knows nothing of what evaluates it, a solve of its
+/// own ([`attempt`]) or the shared calls of several.
+#[derive(Default)]
+struct Desk {
+    /// The unknowns of the evaluation it stopped at, one array for all.
+    z: std::cell::RefCell<Vec<f64>>,
+    ask: std::cell::RefCell<Option<Ask>>,
+    answer: std::cell::RefCell<Option<Answer>>,
+    /// The rows of `G_z` it formed, with the number of blocks and the block,
+    /// for the subcycle to keep ([`crate::kept_chord::formed`]).
+    formed: std::cell::RefCell<Vec<(usize, usize, crate::kept_chord::Rows)>>,
+}
+
+impl Desk {
+    async fn get(&self, z: &[f64], ask: Ask) -> Answer {
+        {
+            let mut at = self.z.borrow_mut();
+            at.clear();
+            at.extend_from_slice(z);
+        }
+        *self.ask.borrow_mut() = Some(ask);
+        std::future::poll_fn(|_| match self.answer.borrow_mut().take() {
+            Some(a) => std::task::Poll::Ready(a),
+            None => std::task::Poll::Pending,
+        })
+        .await
+    }
+
+    fn keep_formed(&self, held: HeldChord<'_>) {
+        if let Some(id) = held.node() {
+            for (ng, b, rows) in self.formed.take() {
+                crate::kept_chord::formed(id, ng, b, rows);
+            }
+        }
+    }
+
+    /// Answers the evaluation the attempt stopped at.
+    fn answer(&self, by: impl FnOnce(Ask, &[f64]) -> Answer) {
+        let ask = self.ask.borrow_mut().take();
+        let answer = by(
+            ask.expect("an attempt stops at an evaluation"),
+            &self.z.borrow(),
+        );
+        *self.answer.borrow_mut() = Some(answer);
+    }
+
+    async fn residual(&self, z: &[f64], cells: Option<AtCells>) -> Vec<f64> {
+        match self.get(z, Ask::Residual(cells)).await {
+            Answer::Residual(g) => g,
+            _ => unreachable!("the answer is the ask's"),
+        }
+    }
+
+    async fn jacobian(&self, z: &[f64], cells: Option<AtCells>) -> Entries {
+        match self.get(z, Ask::Jacobian(cells)).await {
+            Answer::Jacobian(a) => a,
+            _ => unreachable!("the answer is the ask's"),
+        }
+    }
+
+    async fn picard(
+        &self,
+        z: &[f64],
+        relaxed: Option<Vec<Vec<f64>>>,
+        held: Option<Arc<HeldElements>>,
+    ) -> Result<PicardMatrix, Error> {
+        match self.get(z, Ask::Picard(relaxed, held)).await {
+            Answer::Picard(a) => a.map_err(frozen_failed),
+            _ => unreachable!("the answer is the ask's"),
+        }
+    }
+}
+
+fn frozen_failed(e: String) -> Error {
+    Error::Run(format!("solve: the frozen documents: {e}"))
+}
+
+/// The evaluation `ask` of the solve `r` alone.
+fn evaluate<T: Scalar>(
+    r: &SolveResidual<'_, T>,
+    entries: Option<&SolveEntries>,
+    fz: Option<&dyn FrozenEval>,
+    frelax: &[(usize, f64)],
+    p: &[f64],
+    ask: Ask,
+    z: &[f64],
+) -> Answer {
+    let enter = |cells: Option<AtCells>| {
+        cells.map(|(sets, cells)| crate::planned::CellScope::enter(sets, cells))
+    };
+    match ask {
+        Ask::Residual(cells) => {
+            let _cells = enter(cells);
+            Answer::Residual(r.g(z, p))
+        }
+        Ask::Jacobian(cells) => {
+            let _cells = enter(cells);
+            Answer::Jacobian(r.gz_with_entries(z, p, entries))
+        }
+        Ask::Values(held) => {
+            let f = fz.expect("the solve has frozen observeds");
+            Answer::Values(frozen_values(r, f, held.as_deref(), z, p))
+        }
+        Ask::Picard(relaxed, held) => {
+            let f = fz.expect("a picard solve's frozen observeds");
+            Answer::Picard(picard_matrix(r, f, frelax, p, z, relaxed, held.as_deref()))
+        }
+    }
+}
+
+/// The frozen observeds at `z`, with `G` when the frozen residual document
+/// gives it in the same evaluation.
+fn frozen_values<T: Scalar>(
+    r: &SolveResidual<'_, T>,
+    f: &dyn FrozenEval,
+    held: Option<&HeldElements>,
+    z: &[f64],
+    p: &[f64],
+) -> Result<(Values, Option<Vec<f64>>), String> {
+    let (v, g) = if let Some(held) = held {
+        let residual = one_document(r, f).then_some(r.dofs);
+        r.read_state(z, |x| f.values_held(held, x, residual, p, r.t))?
+    } else if one_document(r, f) {
+        f.values_with_residual(&r.state_f64(z), p, r.t, r.dofs)?
+    } else {
+        (f.values(&r.state_f64(z), p, r.t)?, None)
+    };
+    Ok((Arc::new(v), g))
+}
+
+/// With relaxed frozen observeds (`underrelax_frozen`, D139), the picard step
+/// solves the frozen system at Ō_k = ω O(z_k) + (1 − ω) Ō_{k−1} (Ō_1 =
+/// O(z_1)): its Jacobian at Ō_k, and the residual at Ō_k,
+/// G + (J(Ō_k) − J(O)) z, which is exact when the residual is affine in the
+/// unknowns with the frozen observeds held, as a picard iteration presumes.
+fn picard_matrix<T: Scalar>(
+    r: &SolveResidual<'_, T>,
+    f: &dyn FrozenEval,
+    frelax: &[(usize, f64)],
+    p: &[f64],
+    z: &[f64],
+    prev: Option<Vec<Vec<f64>>>,
+    held: Option<&HeldElements>,
+) -> Result<PicardMatrix, String> {
+    let count = |n| crate::profile::solve_count(crate::profile::Counter::Jacobians, n);
+    let plain = |entries| PicardMatrix {
+        entries,
+        shift: None,
+        relaxed: None,
+    };
+    let form = |values: Vec<Vec<f64>>, jac: &JacobianAt| -> Result<PicardMatrix, String> {
+        if frelax.is_empty() {
+            count(1);
+            return jac(&values).map(plain);
+        }
+        let mut ob = values.clone();
+        if let Some(prev) = &prev {
+            for &(i, w) in frelax {
+                for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
+                    ob[i][e] = w * a + (1.0 - w) * b;
+                }
+            }
+        }
+        let jo = jac(&values)?;
+        let jb = jac(&ob)?;
+        count(2);
+        let mut sh = vec![0.0; z.len()];
+        for (&(row, col), v) in &jb {
+            sh[row] += v * z[col];
+        }
+        for (&(row, col), v) in &jo {
+            sh[row] -= v * z[col];
+        }
+        Ok(PicardMatrix {
+            entries: jb,
+            shift: Some(sh),
+            relaxed: Some(ob),
+        })
+    };
+    if let Some(held) = held.filter(|_| f.jacobian_at_cells()) {
+        return r.read_state(z, |x| {
+            let (values, _) = f.values_held(held, x, None, p, r.t)?;
+            form(values, &|o| f.jacobian_held(x, held, o, p, r.t))
+        });
+    }
+    let x = r.state_f64(z);
+    if frelax.is_empty() {
+        count(1);
+        return f.jacobian(&x, p, r.t).map(plain);
+    }
+    form(f.values(&x, p, r.t)?, &|o| f.jacobian_at(&x, o, p, r.t))
+}
+
+/// The iteration of an attempt by another method than relax, from `z0`: it
+/// stops at every evaluation it needs (`desk`) and goes on from the result.
+/// With `whole` every evaluation is of the whole domain.
+#[allow(clippy::too_many_arguments)]
+async fn iterate(
+    desk: &Desk,
+    whole: bool,
+    entries: Option<&SolveEntries>,
+    fz: Option<&dyn FrozenEval>,
+    bl: &Blocks<'_>,
+    z0: &[f64],
+    m: &SolveMethod,
+    l: &[f64],
+    h: &[f64],
+    omega: f64,
+    d: &[f64],
+    ev: &mut Evals,
+    held_chord: HeldChord<'_>,
+) -> Result<(Vec<f64>, bool, usize), Error> {
+    // What it takes from its caller's scopes it takes before it first stops.
+    let held_rows = match held_chord {
+        HeldChord::Start(id) if m.chord && m.kind == MethodKind::Newton => {
+            crate::kept_chord::held(id, if m.per_block { bl.blocks.len() } else { 1 })
+        }
+        _ => None,
+    };
     // The iteration works on the scaled residual D·G (§15.1, D125); the
     // convergence test on the unscaled one. An evaluation at the iterate of
     // the last one takes its values (D245).
-    let gs = |ev: &mut Evals, z: &[f64], p: &[f64]| -> Vec<f64> {
-        ev.g(r, z, p).iter().zip(d).map(|(a, b)| a * b).collect()
+    let gs = async |ev: &mut Evals, z: &[f64]| -> Vec<f64> {
+        let g = ev.ask_g(desk, z).await;
+        g.iter().zip(d).map(|(a, b)| a * b).collect()
     };
     let conv = |z: &[f64], g: &[f64]| -> f64 {
         let gu: Vec<f64> = g.iter().zip(d).map(|(a, b)| a / b).collect();
@@ -3320,11 +3676,11 @@ fn attempt<T: Scalar>(
     } else {
         None
     };
-    let observed = |ev: &mut Evals, z: &[f64]| -> Result<Vec<f64>, Error> {
-        let (Some(f), Some(i)) = (fz, m.rel_change) else {
+    let observed = async |ev: &mut Evals, z: &[f64]| -> Result<Vec<f64>, Error> {
+        let (Some(_), Some(i)) = (fz, m.rel_change) else {
             return Ok(vec![]);
         };
-        let mut values = ev.vals(r, f, z, p).map_err(fail)?[i].clone();
+        let mut values = ev.ask_vals(desk, z).await?[i].clone();
         if ev.held.is_some() {
             // The group's elements already.
             return Ok(values);
@@ -3341,7 +3697,7 @@ fn attempt<T: Scalar>(
     };
     let nz = z0.len();
     let mut z = proj(z0, l, h);
-    let mut g = gs(ev, &z, p);
+    let mut g = gs(ev, &z).await;
     let mut rr = reform(&z, &g, l, h);
     let mut n = ninf(&rr);
     if !n.is_finite() {
@@ -3353,7 +3709,7 @@ fn attempt<T: Scalar>(
     if fz.is_some() && m.rel_change.is_some() {
         ev.profile_frozen_eval(crate::profile::Counter::StartEvaluations, &z);
     }
-    let mut o = observed(ev, &z)?;
+    let mut o = observed(ev, &z).await?;
     // The step's groups (D172): the linsolve's blocks under `step_scope`
     // `block`, else one group of every unknown.
     let grp: Vec<usize> = if m.per_block {
@@ -3407,21 +3763,17 @@ fn attempt<T: Scalar>(
         for (o, &cb) in on.iter_mut().zip(&c) {
             *o = cb > m.tol;
         }
-        graw = ev.g(r, &z, p);
+        graw = ev.ask_g(desk, &z).await;
     }
     // D310: the Jacobians the subcycle holds, scaled by this solve's `d`.
-    let node = held_chord.node().filter(|_| chord);
-    if let (true, HeldChord::Start(id)) = (chord, held_chord) {
+    let node = held_chord.node().is_some() && chord;
+    if chord {
         let scaled = |rows: &crate::kept_chord::Rows| {
             rows.iter()
                 .map(|&((r, c), v)| ((r, c), v * d[r]))
                 .collect::<Vec<_>>()
         };
-        for (b, rows) in crate::kept_chord::held(id, ng)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
+        for (b, rows) in held_rows.into_iter().flatten().enumerate() {
             let Some(rows) = rows else { continue };
             if !blockwise {
                 kept = Some(scaled(&rows).into_iter().collect());
@@ -3439,9 +3791,9 @@ fn attempt<T: Scalar>(
     // cell is the whole evaluation's, bit for bit, so a backend that
     // evaluates every block and keeps the selected ones gives the same
     // iterates.
-    let scope = |mask: &dyn Fn(usize) -> bool| -> Option<crate::planned::CellScope> {
+    let scope = |mask: &dyn Fn(usize) -> bool| -> Option<AtCells> {
         let bc = bl.block_cells.filter(|_| blockwise)?;
-        if r.team.is_some()
+        if whole
             || crate::lanes::node_stopped().is_some()
             || crate::lanes::in_round()
             || (0..ng).all(mask)
@@ -3452,31 +3804,21 @@ fn attempt<T: Scalar>(
             .filter(|&b| mask(b))
             .flat_map(|b| bc.cells[b].iter().copied())
             .collect();
-        Some(crate::planned::CellScope::enter(
-            Arc::clone(&bc.sets),
-            Arc::from(flat),
-        ))
+        Some((Arc::clone(&bc.sets), Arc::from(flat)))
     };
     // The unscaled G at `zz` on the blocks `mask` selects; its other
     // entries are unspecified. An evaluation at some cells is not kept
     // (§15.10).
-    let g_at = |ev: &mut Evals, zz: &[f64], mask: &dyn Fn(usize) -> bool| -> Vec<f64> {
+    let g_at = async |ev: &mut Evals, zz: &[f64], mask: &dyn Fn(usize) -> bool| -> Vec<f64> {
         match scope(mask) {
-            Some(sc) => {
-                let v = r.g(zz, p);
-                drop(sc);
-                v
-            }
-            None => ev.g(r, zz, p),
+            Some(cells) => desk.residual(zz, Some(cells)).await,
+            None => ev.ask_g(desk, zz).await,
         }
     };
     if m.kind != MethodKind::Ptc {
         count(0);
     }
     // underrelax_frozen (D139): the relaxed frozen observeds Ō_{k−1}.
-    let picard_cells = held
-        .as_deref()
-        .filter(|_| m.kind == MethodKind::Picard && fz.is_some_and(FrozenEval::jacobian_at_cells));
     let mut obar: Option<Vec<Vec<f64>>> = None;
     for k in 1..=m.maxiter {
         crate::profile::solve_count(crate::profile::Counter::Iterations, 1);
@@ -3498,52 +3840,11 @@ fn attempt<T: Scalar>(
         // the frozen observeds held, as a picard iteration presumes.
         let mut shift: Option<Vec<f64>> = None;
         let mut a = match (m.kind, fz) {
-            (MethodKind::Picard, Some(f)) => {
-                let mut form =
-                    |values: Vec<Vec<f64>>, jac: &JacobianAt| -> Result<Entries, String> {
-                        if frelax.is_empty() {
-                            crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                            return jac(&values);
-                        }
-                        let mut ob = values.clone();
-                        if let Some(prev) = &obar {
-                            for &(i, w) in frelax {
-                                for (e, (a, b)) in values[i].iter().zip(&prev[i]).enumerate() {
-                                    ob[i][e] = w * a + (1.0 - w) * b;
-                                }
-                            }
-                        }
-                        let jo = jac(&values)?;
-                        let jb = jac(&ob)?;
-                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 2);
-                        let mut sh = vec![0.0; nz];
-                        for (&(row, col), v) in &jb {
-                            sh[row] += v * z[col];
-                        }
-                        for (&(row, col), v) in &jo {
-                            sh[row] -= v * z[col];
-                        }
-                        shift = Some(sh);
-                        obar = Some(ob);
-                        Ok(jb)
-                    };
-                if let Some(held) = picard_cells {
-                    r.read_state(&z, |x| {
-                        let (values, _) = f.values_held(held, x, None, p, r.t)?;
-                        form(values, &|o| f.jacobian_held(x, held, o, p, r.t))
-                    })
-                } else {
-                    let x = r.state_f64(&z);
-                    if frelax.is_empty() {
-                        crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                        f.jacobian(&x, p, r.t)
-                    } else {
-                        form(f.values(&x, p, r.t).map_err(fail)?, &|o| {
-                            f.jacobian_at(&x, o, p, r.t)
-                        })
-                    }
-                }
-                .map_err(fail)?
+            (MethodKind::Picard, Some(_)) => {
+                let prev = obar.take();
+                let formed = desk.picard(&z, prev, held.clone()).await?;
+                (shift, obar) = (formed.shift, formed.relaxed);
+                formed.entries
             }
             _ if blockwise => {
                 // D256: the Jacobian at the blocks still iterating that
@@ -3556,17 +3857,15 @@ fn attempt<T: Scalar>(
                     if m.kind != MethodKind::Ptc {
                         count(2);
                     }
-                    let sc = scope(&need);
-                    let mut formed = r.gz_with_entries(&z, p, entries);
-                    drop(sc);
+                    let mut formed = desk.jacobian(&z, scope(&need)).await;
                     formed.retain(|&(row, _), _| need(grp[row]));
-                    if let Some(id) = node {
+                    if node {
                         let mut rows = vec![BlockEntries::new(); ng];
                         for (&rc, &v) in &formed {
                             rows[grp[rc.0]].push((rc, v));
                         }
                         for (b, rows) in rows.into_iter().enumerate().filter(|&(b, _)| need(b)) {
-                            crate::kept_chord::formed(id, ng, b, rows.into());
+                            desk.formed.borrow_mut().push((ng, b, rows.into()));
                         }
                     }
                     for ((row, _), v) in formed.iter_mut() {
@@ -3593,7 +3892,7 @@ fn attempt<T: Scalar>(
             _ if chord && !fresh => kept.clone().expect("a formed Jacobian"),
             _ => {
                 crate::profile::solve_count(crate::profile::Counter::Jacobians, 1);
-                r.gz_with_entries(&z, p, entries)
+                desk.jacobian(&z, None).await
             }
         };
         if m.kind != MethodKind::Ptc {
@@ -3603,9 +3902,9 @@ fn attempt<T: Scalar>(
             if m.kind != MethodKind::Ptc {
                 count(2);
             }
-            if let Some(id) = node {
+            if node {
                 let rows: BlockEntries = a.iter().map(|(&rc, &v)| (rc, v)).collect();
-                crate::kept_chord::formed(id, ng, 0, rows.into());
+                desk.formed.borrow_mut().push((ng, 0, rows.into()));
             }
             for ((row, _), v) in a.iter_mut() {
                 *v *= d[*row];
@@ -3679,7 +3978,7 @@ fn attempt<T: Scalar>(
                 let gnew = if blockwise {
                     // D256: the blocks still iterating; the others keep
                     // their iterate and their values.
-                    let raw = g_at(ev, &znew, &|b| on[b]);
+                    let raw = g_at(ev, &znew, &|b| on[b]).await;
                     let mut gnew = g.clone();
                     for i in 0..nz {
                         if on[grp[i]] {
@@ -3689,7 +3988,7 @@ fn attempt<T: Scalar>(
                     }
                     gnew
                 } else {
-                    gs(ev, &znew, p)
+                    gs(ev, &znew).await
                 };
                 let rnew = reform(&znew, &gnew, l, h);
                 let nnew = ninf(&rnew);
@@ -3806,20 +4105,20 @@ fn attempt<T: Scalar>(
                     // different trials. Keep the original ladder's residual
                     // until a later trial is accepted.
                     let mut evaluate_trial =
-                        |ev: &mut Evals,
-                         zt: &[f64],
-                         deciding: &[bool],
-                         done: &mut [bool],
-                         alpha: &mut [f64],
-                         length: &dyn Fn(usize) -> f64,
-                         original: bool| {
+                        async |ev: &mut Evals,
+                               zt: &[f64],
+                               deciding: &[bool],
+                               done: &mut [bool],
+                               alpha: &mut [f64],
+                               length: &dyn Fn(usize) -> f64,
+                               original: bool| {
                             let mut remember = |i: usize, raw: f64, scaled: f64| {
                                 seen.0[i] = zt[i];
                                 seen.1[i] = raw;
                                 seen.2[i] = scaled;
                             };
                             let (gt, raw) = if blockwise {
-                                let raw = g_at(ev, zt, &|b| deciding[b]);
+                                let raw = g_at(ev, zt, &|b| deciding[b]).await;
                                 let mut gt = g.clone();
                                 for i in 0..nz {
                                     if deciding[grp[i]] {
@@ -3836,7 +4135,7 @@ fn attempt<T: Scalar>(
                                 if !original && minimum_eval.is_none() && ev.at(zt).is_none() {
                                     minimum_eval = ev.last.take();
                                 }
-                                (gs(ev, zt, p), Vec::new())
+                                (gs(ev, zt).await, Vec::new())
                             };
                             let pt = half_sq(&reform(zt, &gt, l, h));
                             for k in 0..ng {
@@ -3912,7 +4211,8 @@ fn attempt<T: Scalar>(
                             &mut alpha,
                             &|_| aj,
                             j < TRIALS,
-                        );
+                        )
+                        .await;
                         if done.iter().all(|&x| x) {
                             break;
                         }
@@ -3976,7 +4276,8 @@ fn attempt<T: Scalar>(
                                 &mut alpha,
                                 &|k| breaks[k][j],
                                 false,
-                            );
+                            )
+                            .await;
                         }
                         for k in 0..ng {
                             if !done[k] {
@@ -4005,7 +4306,7 @@ fn attempt<T: Scalar>(
                     }
                     let left: Vec<bool> = (0..ng).map(|b| on[b] && !taken[b]).collect();
                     let raw = if left.iter().any(|&x| x) {
-                        g_at(ev, &z, &|b| left[b])
+                        g_at(ev, &z, &|b| left[b]).await
                     } else {
                         Vec::new()
                     };
@@ -4021,7 +4322,7 @@ fn attempt<T: Scalar>(
                     }
                 } else {
                     // D245: at the last trial's iterate, that trial's G.
-                    g = gs(ev, &z, p);
+                    g = gs(ev, &z).await;
                 }
                 rr = reform(&z, &g, l, h);
                 let n_prev = n;
@@ -4080,7 +4381,7 @@ fn attempt<T: Scalar>(
                 return Ok((z, true, k));
             }
         } else {
-            let onew = observed(ev, &z)?;
+            let onew = observed(ev, &z).await?;
             let met = conv(&z, &g) <= m.tol && ev.rel_met(entries, m, &onew, &o);
             o = onew;
             if met {
@@ -4788,6 +5089,266 @@ impl LaneRun for RelaxJob {
     }
 }
 
+/// How an attempt ended: its iterate, whether it converged, its iterations.
+type AttemptEnd = Result<(Vec<f64>, bool, usize), Error>;
+
+/// A solve's evaluations as lanes, per block ([`SolveResidual::columns`]).
+struct BlockColumns {
+    blocks: Vec<Arc<crate::planned::SolveColumns>>,
+    /// The residual's requests and its Jacobian's.
+    requests: [Vec<crate::lanes::Request>; 2],
+}
+
+/// The first attempt of a lane's `newton` or `ptc` solve ([`iterate`]),
+/// stopped at an evaluation. It borrows only the schedule: what it takes from
+/// the solve that began it is its own.
+pub(crate) struct NewtonJob<'s> {
+    run: std::pin::Pin<Box<dyn std::future::Future<Output = (Evals, AttemptEnd)> + 's>>,
+    desk: std::rc::Rc<Desk>,
+    held: HeldChord<'s>,
+    /// The solve node, whose counters its iterations add to.
+    id: String,
+    columns: BlockColumns,
+    /// The blocks' cells, when it evaluates each block at its own.
+    cells: Option<&'s BlockCells>,
+    /// The document it waits for.
+    waits: Option<usize>,
+    /// What the cells taken so far gave, but for a Jacobian's entries,
+    /// summed once all have given theirs.
+    taken: Option<Answer>,
+    jacobian: Vec<((usize, usize), f64)>,
+    end: Option<(Evals, AttemptEnd)>,
+    failed: bool,
+    broken: Option<String>,
+}
+
+enum NewtonBegun<'s> {
+    Paused(Box<NewtonJob<'s>>),
+    /// It ended, or its evaluations cannot be lanes and it ran to its end.
+    Ended(Box<Evals>, AttemptEnd),
+}
+
+impl<'s> NewtonJob<'s> {
+    /// Whether every evaluation of the method's attempt is the residual's or
+    /// its Jacobian's, each at the solve's cell or at cells of its blocks,
+    /// which then read nothing of each other.
+    fn serves(m: &SolveMethod, bl: &Blocks<'_>) -> bool {
+        iterates_in_lanes(m)
+            && (bl.blocks.len() == 1
+                || m.converges_per_block() && bl.independent && bl.block_cells.is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin<T: Scalar>(
+        r: &SolveResidual<'_, T>,
+        entries: Option<&'s SolveEntries>,
+        fz: Option<&'s dyn FrozenEval>,
+        bl: std::rc::Rc<Blocks<'s>>,
+        z0: &[f64],
+        p: &[f64],
+        m: &'s SolveMethod,
+        (l, h, d): (&[f64], &[f64], &[f64]),
+        mut ev: Evals,
+        held: HeldChord<'s>,
+    ) -> NewtonBegun<'s> {
+        crate::profile::solve_count(crate::profile::Counter::Attempts, 1);
+        let desk = std::rc::Rc::new(Desk::default());
+        let whole = r.team.is_some();
+        let cells = bl.block_cells.filter(|_| bl.blocks.len() > 1);
+        let mut run: std::pin::Pin<Box<dyn std::future::Future<Output = _> + 's>> = {
+            let desk = std::rc::Rc::clone(&desk);
+            let (z0, l, h, d) = (z0.to_vec(), l.to_vec(), h.to_vec(), d.to_vec());
+            Box::pin(async move {
+                let end = iterate(
+                    &desk, whole, entries, fz, &bl, &z0, m, &l, &h, 1.0, &d, &mut ev, held,
+                );
+                let end = end.await;
+                (ev, end)
+            })
+        };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut first = true;
+        loop {
+            if let std::task::Poll::Ready((ev, end)) = run.as_mut().poll(&mut cx) {
+                desk.keep_formed(held);
+                return NewtonBegun::Ended(Box::new(ev), end);
+            }
+            let columns = (first.then_some(entries).flatten())
+                .and_then(|entries| r.columns(entries, &desk.z.borrow(), p, cells));
+            first = false;
+            if let (Some(columns), Some(waits)) = (columns, desk.waits_for()) {
+                return NewtonBegun::Paused(Box::new(NewtonJob {
+                    run,
+                    desk,
+                    held,
+                    id: crate::profile::current_solve(),
+                    columns,
+                    cells,
+                    waits: Some(waits),
+                    taken: None,
+                    jacobian: Vec::new(),
+                    end: None,
+                    failed: false,
+                    broken: None,
+                }));
+            }
+            desk.answer(|ask, z| evaluate(r, entries, fz, &[], p, ask, z));
+        }
+    }
+
+    pub(crate) fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    /// Its evaluations and end, in its lane's scopes again; `None` when an
+    /// evaluation failed.
+    fn made(self) -> Option<(Evals, AttemptEnd)> {
+        let end = self.end.filter(|_| !self.failed)?;
+        self.desk.keep_formed(self.held);
+        Some(end)
+    }
+}
+
+impl Desk {
+    /// The document of the evaluation the attempt stopped at: the residual's
+    /// (0) or its Jacobian's (1).
+    fn waits_for(&self) -> Option<usize> {
+        match &*self.ask.borrow() {
+            Some(Ask::Residual(_)) => Some(0),
+            Some(Ask::Jacobian(_)) => Some(1),
+            _ => None,
+        }
+    }
+}
+
+/// The entries `given`, those at one place summed in their order, as
+/// `add_entries` sums them. Leaves `given` empty.
+fn summed_entries(given: &mut Vec<((usize, usize), f64)>) -> Entries {
+    given.sort_by_key(|&(at, _)| at);
+    let mut n = 0;
+    for k in 0..given.len() {
+        let (at, v) = given[k];
+        if n > 0 && given[n - 1].0 == at {
+            given[n - 1].1 += v;
+        } else {
+            given[n] = (at, 0.0 + v);
+            n += 1;
+        }
+    }
+    given.truncate(n);
+    given.drain(..).collect()
+}
+
+impl LaneRun for NewtonJob<'_> {
+    const DOCUMENTS: usize = 2;
+    const WHAT: &'static str = "an iteration of a solve";
+
+    fn requests(&mut self, doc: usize) -> Option<LaneRequests> {
+        Some(LaneRequests {
+            lanes: Arc::clone(&self.columns.blocks[0].docs[doc].lanes),
+            requests: std::mem::take(&mut self.columns.requests[doc]),
+        })
+    }
+
+    fn waits_for(&self) -> Option<usize> {
+        self.waits.filter(|_| !self.failed)
+    }
+
+    fn post(&mut self, requests: &mut [crate::lanes::Request], cell: &mut dyn FnMut(usize)) {
+        let doc = self.waits.expect("a run that waits");
+        let z = self.desk.z.borrow();
+        self.taken = Some(match doc {
+            0 => Answer::Residual(vec![0.0; z.len()]),
+            _ => Answer::Jacobian(Entries::new()),
+        });
+        let ask = self.desk.ask.borrow();
+        let of = match (&*ask, self.cells) {
+            (Some(Ask::Residual(Some(at)) | Ask::Jacobian(Some(at))), Some(b)) => Some((at, b)),
+            _ => None,
+        };
+        for (b, columns) in self.columns.blocks.iter().enumerate() {
+            // An evaluation at some cells is at the blocks still iterating.
+            if of.is_some_and(|((sets, at), of)| {
+                (at.chunks_exact(sets.len())).all(|c| c != &of.cells[b][..])
+            }) {
+                continue;
+            }
+            for &(at, i) in &columns.docs[doc].unknowns {
+                requests[b].set(at, z[i]);
+            }
+            cell(b);
+        }
+    }
+
+    fn take(&mut self, b: usize, (du, stride, lane): crate::lanes::LaneColumn<'_>) {
+        let value = |o: usize| du[o * stride + lane];
+        let columns = &self.columns.blocks[b];
+        // As the residual operator accumulates its rows and `add_entries`
+        // the Jacobian's.
+        match self.taken.as_mut().expect("a run that waits") {
+            Answer::Residual(g) => {
+                for &(i, o) in &columns.rows {
+                    g[i] += value(o);
+                }
+            }
+            Answer::Jacobian(_) => {
+                self.jacobian
+                    .extend((columns.entries.iter()).map(|&(o, r, c)| ((r, c), value(o))));
+            }
+            _ => unreachable!("a lane's documents"),
+        }
+    }
+
+    fn go_on(&mut self) {
+        let mut taken = self.taken.take().expect("a run that waits");
+        if let Answer::Jacobian(a) = &mut taken {
+            *a = summed_entries(&mut self.jacobian);
+        }
+        self.desk.answer(|_, _| taken);
+        let _profiled = crate::profile::solve(&self.id);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match self.run.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(end) => {
+                self.waits = None;
+                self.end = Some(end);
+            }
+            std::task::Poll::Pending => {
+                self.waits = self.desk.waits_for();
+                debug_assert!(self.waits.is_some(), "an evaluation that cannot be a lane");
+                self.failed |= self.waits.is_none();
+            }
+        }
+    }
+
+    fn fail(&mut self, shared: Option<String>) {
+        self.failed = true;
+        self.broken = shared.or(self.broken.take());
+    }
+}
+
+/// Whether the method's first attempt is one [`newton_lanes`] can take.
+pub(crate) fn iterates_in_lanes(m: &SolveMethod) -> bool {
+    matches!(m.kind, MethodKind::Newton | MethodKind::Ptc) && m.rel_change.is_none()
+}
+
+/// The blocks of a solve that [`newton_lanes`] takes, a lane each.
+pub(crate) fn blocks_in_lanes(info: &AlgebraicInfo, m: &SolveMethod) -> usize {
+    let blocks = info.blocks.as_ref().filter(|_| m.block);
+    blocks.map_or(1, Vec::len)
+}
+
+/// Takes the first attempts of several lanes' solves to their ends, in shared
+/// calls ([`run_lanes`]): each iterates by itself, by the code of a solve made
+/// alone. `batch`: the blocks of all the lanes of the batch ([`run_lanes`]).
+pub(crate) fn newton_lanes(runs: &mut [&mut NewtonJob<'_>], batch: Option<usize>) {
+    NEWTON_LANES.fetch_add(runs.len(), std::sync::atomic::Ordering::Relaxed);
+    run_lanes(runs, batch);
+}
+
+/// The solves whose first attempts were taken together with others, over the
+/// process: how the tests see that they share calls.
+pub static NEWTON_LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Makes the passes of several lanes' `relax` attempts, each from the
 /// evaluation it stopped at to its end, in shared calls ([`run_lanes`]). The
 /// arithmetic of a pass is the same code as in one made alone ([`RelaxRun`]).
@@ -4850,8 +5411,9 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
     warm: &[f64],
     initial: &[f64],
     id: &str,
-    started: Option<SolveStart>,
+    started: Option<SolveStart<'_>>,
 ) -> Result<SolveOutcome, Error> {
+    let mut made = None;
     let (evals, bounds, invariants) = match started {
         None => (Evals::default(), None, None),
         Some(SolveStart::Ended(o)) => return *o,
@@ -4862,18 +5424,28 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
                 invariants,
                 job,
             } = *p;
-            match job.made() {
-                Some(made) => {
-                    evals.stage.made = Some(made);
-                    (evals, Some(bounds), invariants)
-                }
-                // An evaluation of a pass failed: the solve as without lanes.
-                None => (Evals::default(), None, None),
+            match job {
+                Job::Relax(job) => match job.made() {
+                    Some(made) => {
+                        evals.stage.made = Some(made);
+                        (evals, Some(bounds), invariants)
+                    }
+                    // An evaluation of a pass failed: the solve as without
+                    // lanes.
+                    None => (Evals::default(), None, None),
+                },
+                Job::Newton(job) => match job.made() {
+                    Some((evals, end)) => {
+                        made = Some(end);
+                        (evals, Some(bounds), invariants)
+                    }
+                    None => (Evals::default(), None, None),
+                },
             }
         }
     };
     match solve_from(
-        r, entries, info, p, pnames, m, warm, initial, id, evals, bounds, invariants,
+        r, entries, info, p, pnames, m, warm, initial, id, evals, bounds, invariants, made,
     )? {
         SolveStart::Ended(o) => *o,
         SolveStart::Paused(_) => unreachable!("not asked to pause"),
@@ -4883,21 +5455,24 @@ pub(crate) fn run_solve_with_entries<T: Scalar>(
 /// Begins a solve: runs it up to the passes of its first attempt, for
 /// [`relax_lanes`], or to its end where it has none to hand over.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start_solve<T: Scalar>(
+pub(crate) fn start_solve<'s, T: Scalar>(
     r: &SolveResidual<'_, T>,
-    entries: Option<&SolveEntries>,
-    info: &AlgebraicInfo,
+    entries: Option<&'s SolveEntries>,
+    info: &'s AlgebraicInfo,
     p: &[f64],
     pnames: &[String],
-    m: &SolveMethod,
+    m: &'s SolveMethod,
     warm: &[f64],
     initial: &[f64],
-    id: &str,
-) -> SolveStart {
+    id: &'s str,
+) -> SolveStart<'s> {
     let mut evals = Evals::default();
-    evals.stage.pause = m.kind == MethodKind::Relax;
+    evals.stage.pause = matches!(
+        m.kind,
+        MethodKind::Relax | MethodKind::Newton | MethodKind::Ptc
+    );
     solve_from(
-        r, entries, info, p, pnames, m, warm, initial, id, evals, None, None,
+        r, entries, info, p, pnames, m, warm, initial, id, evals, None, None, None,
     )
     .unwrap_or_else(|e| SolveStart::Ended(Box::new(Err(e))))
 }
@@ -4905,20 +5480,21 @@ pub(crate) fn start_solve<T: Scalar>(
 /// A solve from its start, or with the `begun` bounds and the `invariants` of
 /// a paused one from where it stopped.
 #[allow(clippy::too_many_arguments)]
-fn solve_from<T: Scalar>(
+fn solve_from<'s, T: Scalar>(
     r: &SolveResidual<'_, T>,
-    entries: Option<&SolveEntries>,
-    info: &AlgebraicInfo,
+    entries: Option<&'s SolveEntries>,
+    info: &'s AlgebraicInfo,
     p: &[f64],
     pnames: &[String],
-    m: &SolveMethod,
+    m: &'s SolveMethod,
     warm: &[f64],
     initial: &[f64],
-    id: &str,
+    id: &'s str,
     mut evals: Evals,
     begun: Option<BoxScale>,
     invariants: Option<crate::planned::InvariantScope>,
-) -> Result<SolveStart, Error> {
+    made: Option<AttemptEnd>,
+) -> Result<SolveStart<'s>, Error> {
     let _profiled = crate::profile::solve(id);
     // Referenced bounds and scales are evaluated once per invocation (D125),
     // and again from the scaled parameters after a scale_param action
@@ -4989,9 +5565,48 @@ fn solve_from<T: Scalar>(
         None => bounds(p, &mut evals)?,
     };
     let fz = frozen_of(info, m)?;
-    let bl = Blocks::new(info, m, r.ops)?;
+    let bl = std::rc::Rc::new(Blocks::new(info, m, r.ops)?);
     let mut actions = Vec::new();
     let mut last = Vec::new();
+    let chord = if m.chord_subcycle {
+        HeldChord::Start(id)
+    } else {
+        HeldChord::No
+    };
+    let made = match made {
+        None if evals.stage.pause && NewtonJob::serves(m, &bl) => {
+            evals.stage.pause = false;
+            let own = std::mem::take(&mut evals);
+            let begun = NewtonJob::begin(
+                r,
+                entries,
+                fz,
+                std::rc::Rc::clone(&bl),
+                warm,
+                p,
+                m,
+                (&l, &h, &d),
+                own,
+                chord,
+            );
+            match begun {
+                NewtonBegun::Paused(job) => {
+                    return Ok(SolveStart::Paused(Box::new(SolvePause {
+                        evals,
+                        bounds: (l, h, d),
+                        invariants: (invariants.as_ref())
+                            .and_then(|_| crate::planned::InvariantScope::current()),
+                        job: Job::Newton(job),
+                    })))
+                }
+                NewtonBegun::Ended(own, end) => {
+                    evals = *own;
+                    Some(end)
+                }
+            }
+        }
+        made => made,
+    };
     let ev = &mut evals;
     let mut first = |ev: &mut Evals, held: HeldChord<'_>| {
         attempt(
@@ -5013,7 +5628,10 @@ fn solve_from<T: Scalar>(
         )
     };
     let (mut z, mut ok, mut it) = if m.chord_subcycle {
-        let started = first(ev, HeldChord::Start(id))?;
+        let started = match made {
+            Some(end) => end?,
+            None => first(ev, chord)?,
+        };
         if !started.1 && crate::kept_chord::any(id) {
             // D310: an attempt that failed on a kept Jacobian is taken once
             // more with its own, before any recover step.
@@ -5021,8 +5639,10 @@ fn solve_from<T: Scalar>(
         } else {
             started
         }
+    } else if let Some(end) = made {
+        end?
     } else {
-        first(ev, HeldChord::No).or_else(|e| match ev.stage.paused {
+        first(ev, chord).or_else(|e| match ev.stage.paused {
             Some(_) => Ok((Vec::new(), true, 0)),
             None => Err(e),
         })?
@@ -5033,7 +5653,7 @@ fn solve_from<T: Scalar>(
             bounds: (l, h, d),
             invariants: (invariants.as_ref())
                 .and_then(|_| crate::planned::InvariantScope::current()),
-            job,
+            job: Job::Relax(job),
         })));
     }
     let ev = &mut evals;
@@ -5148,7 +5768,7 @@ fn solve_from<T: Scalar>(
                 } else {
                     None
                 };
-                let bl = recovery_blocks.as_ref().unwrap_or(&bl);
+                let bl = recovery_blocks.as_ref().unwrap_or(&*bl);
                 (z, ok, it) = attempt(
                     r,
                     entries,

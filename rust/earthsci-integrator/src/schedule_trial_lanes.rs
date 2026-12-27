@@ -338,18 +338,69 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             None => self.evaluate(at, &places),
         };
         let mut ran = leaf.map(|i| self.leaf(i, &places).into_iter());
+        let mut begun = match leaf {
+            Some(_) => None,
+            None => self.begin_solves(at, &places, &from),
+        };
         for (k, &place) in places.iter().enumerate() {
             let ran = ran.as_mut().map(|r| r.next().expect("one per lane"));
-            let (r, fault) = self.visit(place, (&from, k), |lane, u| {
+            let begun = begun.as_mut().map(|b| b[k].take().expect("one per lane"));
+            let none = Rc::default();
+            let from = if begun.is_some() { &none } else { &from };
+            let (r, fault) = self.visit(place, (from, k), |lane, u| {
                 lane.runs += 1;
-                let r = match ran {
-                    Some(r) => r,
-                    None => lane.ex.trial_node(&mut lane.trials, u),
+                let r = match (ran, begun) {
+                    (Some(r), _) => r,
+                    (_, Some((entry, fault))) => match (entry, fault) {
+                        (_, Some(e)) => return Err(e),
+                        (Ok(entry), _) => lane.ex.end_solve(&mut lane.trials, u, entry),
+                        (Err(e), _) => Err(e),
+                    },
+                    (None, None) => lane.ex.trial_node(&mut lane.trials, u),
                 };
                 lane.ex.trial_moved(&mut lane.trials, u, r)
             });
             self.go_on(place, fault.map_or(r, Err));
         }
+    }
+
+    /// Where the lanes `places` stand at a solve whose iterations can share
+    /// calls: begins each lane's, on its results of `from`, and takes their
+    /// first attempts to the end together. Per lane, what the node's entry
+    /// left, and the fault of a shared call.
+    #[allow(clippy::type_complexity)]
+    fn begin_solves(
+        &mut self,
+        at: At,
+        places: &[usize],
+        from: &Rc<Vec<WideResults>>,
+    ) -> Option<Vec<Option<(Result<ChildEntry, Error>, Option<Error>)>>> {
+        let (At::Rest(i) | At::Lead(i)) = at else {
+            return None;
+        };
+        let set = &self.lane(places[0]).trials.set;
+        let SNode::Solve { idx, .. } = &set.nodes().0[i] else {
+            return None;
+        };
+        let solve = &self.seed.sched.solves[*idx];
+        let method = &solve.method;
+        if set.whole || !crate::algebraic::iterates_in_lanes(method) {
+            return None;
+        }
+        let begun = (places.iter().enumerate())
+            .map(|(k, &place)| {
+                Some(self.visit(place, (from, k), |lane, u| {
+                    lane.ex.begin_solve(&mut lane.trials, u)
+                }))
+            })
+            .collect();
+        let blocks = crate::algebraic::blocks_in_lanes(&solve.info, method);
+        let batch = (!self.compact).then_some(self.lanes.len() * blocks);
+        let mut runs: Vec<_> = (self.lanes.iter_mut().flatten())
+            .filter_map(|l| l.ex.started.as_mut()?.newton())
+            .collect();
+        crate::algebraic::newton_lanes(&mut runs, batch);
+        Some(begun)
     }
 
     /// The leaf at child `i` for the lanes `places`, each over its own

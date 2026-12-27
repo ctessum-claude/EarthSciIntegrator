@@ -6,8 +6,10 @@
 //! bit: its outputs, its tape and its counts of right-hand sides and of
 //! Jacobians formed and reused. In one
 //! case the leaf reads the length of its own step, so the lanes of its calls
-//! differ in a parameter.
+//! differ in a parameter; in another each group's solve has several blocks,
+//! which converge each on its own.
 
+use earthsci_integrator::algebraic::NEWTON_LANES;
 use earthsci_integrator::lanes::{
     GROUP_CALL_OBSERVER, LANES_DIFFERED, OWN_PARAMETER_LANES, ROUND_LANES_SERVED, TEST_REFUSE_CELL,
 };
@@ -21,6 +23,8 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 const CELLS: usize = 7;
+/// The blocks of a solve in the case of several.
+const BINS: usize = 3;
 
 thread_local! {
     /// The widths of the calling thread's shared calls.
@@ -32,14 +36,18 @@ fn record(width: usize, _: usize, _: usize) {
     WIDTHS.with_borrow_mut(|w| w.insert(width));
 }
 
-fn config(chord: Value, reuse: Value, lead: bool, bound: bool) -> Value {
+fn config(chord: Value, reuse: Value, lead: bool, bound: bool, blocks: bool) -> Value {
     let mut leaf = json!({"id": "leaf", "leaf": "dyn", "alg": "ROS2", "dt": "step",
         "linsolve": "dense_lu", "control": {"dt_scope": "global"}});
     if bound {
         leaf["bind_dt"] = json!({"Box.h": "node"});
     }
-    let solve = json!({"id": "solve", "solve": "alg", "unknowns": ["Box.z"], "method": {
+    let mut solve = json!({"id": "solve", "solve": "alg", "unknowns": ["Box.z"], "method": {
         "newton": {"chord": chord}, "converged": {"residual": 1e-12}, "maxiter": 20}});
+    if blocks {
+        solve["method"]["step_scope"] = json!("block");
+        solve["method"]["linsolve"] = json!({"block_lu": {}});
+    }
     let sequence = if lead { [solve, leaf] } else { [leaf, solve] };
     let mut node = json!({
         "id": "sub", "group": ["cell"], "subcycle": {"sequence": sequence},
@@ -57,10 +65,40 @@ fn config(chord: Value, reuse: Value, lead: bool, bound: bool) -> Value {
             "dyn": {"select": {"variables": ["Box.x", "Box.s"], "locality": "pointwise"}},
             "alg": {"select": {"variables": ["Box.z"]}}
         },
+        "axes": {"horizontal": ["cell"]},
         "time": {"start": 0, "end": 10},
         "step": {"dt": 5},
         "schedule": {"sequence": [node]}
     })
+}
+
+/// An equation over the bins too, and with `parts` over their two parts.
+fn over_bins(e: &mut Value, parts: bool) {
+    match e {
+        Value::Array(v) => v.iter_mut().for_each(|e| over_bins(e, parts)),
+        Value::Object(o) => {
+            if o.get("op") == Some(&json!("index")) {
+                let more: &[&str] = match o["args"][0].as_str() {
+                    Some("k" | "w") => &[],
+                    Some("z") => &["j", "m"],
+                    _ => &["j"],
+                };
+                let args = o["args"].as_array_mut().unwrap();
+                args.extend(more.iter().map(|a| json!(a)));
+                return;
+            }
+            o.values_mut().for_each(|e| over_bins(e, parts));
+            if o.contains_key("output_idx") {
+                o["output_idx"] = json!(["i", "j"]);
+                o["ranges"]["j"] = json!({"from": "bin"});
+                if parts {
+                    o["output_idx"] = json!(["i", "j", "m"]);
+                    o["ranges"]["m"] = json!({"from": "part"});
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[test]
@@ -89,22 +127,88 @@ fn every_number_of_places_gives_each_group_alone() {
     let scaled = json!({"op": "*", "args": [0.01, "h"]});
     let factor = json!({"op": "+", "args": [1, scaled]});
     factors.as_array_mut().unwrap().push(factor);
+    // The same over bins too, with two unknowns in each, c_ij w_jm z_ijm +
+    // z_ijm^3 = 1: a block per bin.
+    let mut binned = model.clone();
+    binned["index_sets"]["bin"] = json!({"kind": "interval", "size": BINS});
+    binned["index_sets"]["part"] = json!({"kind": "interval", "size": 2});
+    let m = &mut binned["models"]["Box"];
+    let solve = &mut m["equations"][4]["lhs"]["expr"]["args"][0]["args"][0];
+    let weight = json!({"op": "index", "args": ["w", "j", "m"]});
+    solve["args"].as_array_mut().unwrap().push(weight);
+    for (k, e) in m["equations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        over_bins(e, k > 2);
+    }
+    for v in ["x", "poor", "c"] {
+        m["variables"][v]["shape"] = json!(["cell", "bin"]);
+    }
+    for v in ["s", "z"] {
+        m["variables"][v]["shape"] = json!(["cell", "bin", "part"]);
+    }
+    let w = json!([[1.0, 2.0], [0.7, 1.0], [30.0, 3.0]]);
+    m["variables"]["w"] = json!({"type": "parameter", "shape": ["bin", "part"], "default": w});
     let cases = [
-        ("own", json!(true), json!(false), false, false),
-        ("start", json!(true), json!(true), false, false),
-        ("trial", json!("subcycle"), json!("trial"), false, false),
-        ("lead", json!("subcycle"), json!("trial"), true, false),
-        ("step", json!("subcycle"), json!("trial"), false, true),
+        ("own", json!(true), json!(false), false, false, false),
+        ("start", json!(true), json!(true), false, false, false),
+        (
+            "trial",
+            json!("subcycle"),
+            json!("trial"),
+            false,
+            false,
+            false,
+        ),
+        (
+            "lead",
+            json!("subcycle"),
+            json!("trial"),
+            true,
+            false,
+            false,
+        ),
+        (
+            "step",
+            json!("subcycle"),
+            json!("trial"),
+            false,
+            true,
+            false,
+        ),
+        (
+            "blocks",
+            json!("subcycle"),
+            json!("trial"),
+            false,
+            false,
+            true,
+        ),
+        (
+            "blocks_own",
+            json!(true),
+            json!("trial"),
+            false,
+            false,
+            true,
+        ),
     ];
-    for (name, chord, reuse, lead, bound) in cases {
-        let model = if bound { &stepped } else { &model };
+    for (name, chord, reuse, lead, bound, blocks) in cases {
+        let model = match (bound, blocks) {
+            (true, _) => &stepped,
+            (_, true) => &binned,
+            _ => &model,
+        };
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("trial_lanes")
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.esm"), serde_json::to_vec(model).unwrap()).unwrap();
-        let rc = serde_json::to_vec(&config(chord, reuse, lead, bound)).unwrap();
+        let rc = serde_json::to_vec(&config(chord, reuse, lead, bound, blocks)).unwrap();
         std::fs::write(dir.join("run.json"), rc).unwrap();
         let out = dir.join("plan");
         plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
@@ -141,6 +245,7 @@ fn every_number_of_places_gives_each_group_alone() {
         for (places, threads) in [(3, 1), (CELLS, 1), (2, 2)] {
             for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
                 let before = served();
+                let solves = NEWTON_LANES.load(Ordering::Relaxed);
                 GROUP_CALL_OBSERVER.set(Some(record));
                 let lanes = run(rounds, places, threads);
                 GROUP_CALL_OBSERVER.set(None);
@@ -150,12 +255,19 @@ fn every_number_of_places_gives_each_group_alone() {
                 assert_eq!(lanes.1, alone.1, "{what}: tape");
                 assert_eq!(lanes.2, alone.2, "{what}: right-hand sides");
                 assert_eq!(lanes.3, alone.3, "{what}: Jacobians formed and reused");
+                let solves = NEWTON_LANES.load(Ordering::Relaxed) - solves;
+                assert!(solves > 0, "{what}: no solve iterated with others");
                 // A masked call is as wide as its batch, of `places` groups or
-                // the rest of them, when lanes have ended or stand
-                // elsewhere.
+                // the rest of them (times the blocks of their solves), when lanes have ended, stand elsewhere or
+                // have converged.
                 if threads == 1 && rounds == NodeRounds::DirectMasked {
                     let batches = (0..CELLS).step_by(places);
-                    let batches = batches.map(|g| places.min(CELLS - g)).collect();
+                    let batches = batches.map(|g| places.min(CELLS - g));
+                    let batches = if blocks {
+                        batches.flat_map(|n| [n, BINS * n]).collect()
+                    } else {
+                        batches.collect()
+                    };
                     assert_eq!(widths, batches, "{what}: widths of the calls");
                 } else if threads == 1 {
                     assert!(widths.len() > 1, "{what}: {widths:?}");

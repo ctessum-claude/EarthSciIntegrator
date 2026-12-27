@@ -596,6 +596,11 @@ impl Drop for SolveGuard {
     }
 }
 
+/// The solve running on this thread, where it is counted.
+pub(crate) fn current_solve() -> String {
+    SOLVES.with(|s| s.borrow().last().cloned().unwrap_or_default())
+}
+
 /// Adds `n` to the counter `c` of the solve running on this thread.
 #[inline]
 pub(crate) fn solve_count(c: Counter, n: u64) {

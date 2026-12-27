@@ -3910,6 +3910,25 @@ fn entries_at_cells<'a>(
     Some(Cow::Owned(at))
 }
 
+/// A document a solve evaluates at one cell, as lanes.
+pub(crate) struct SolveColumn {
+    pub(crate) lanes: Arc<crate::lanes::CellLanes>,
+    /// `(position in the column, unknown)`.
+    pub(crate) unknowns: Vec<(usize, usize)>,
+}
+
+/// Where the columns of a solve's evaluations at one cell hold what the solve
+/// sets and reads ([`PlannedOperator::solve_columns`]).
+pub(crate) struct SolveColumns {
+    cell: Vec<i32>,
+    /// The residual's document and the Jacobian's.
+    pub(crate) docs: [SolveColumn; 2],
+    /// `(unknown, element of the residual's result)`: its row sums them.
+    pub(crate) rows: Vec<(usize, usize)>,
+    /// `(element of the Jacobian's result, row, column)`.
+    pub(crate) entries: Vec<(usize, usize, usize)>,
+}
+
 /// An operator's elimination order of a leaf's variables and the entries
 /// `(row, col)` of a cell's block its Jacobian can fill
 /// ([`PlannedOperator::static_block`], D246).
@@ -4527,6 +4546,85 @@ impl PlannedOperator {
                 f(a, b, T::from_f64(f64::NAN));
             }
         }
+    }
+
+    /// The evaluations of a solve's residual and Jacobian over `dofs` at the
+    /// current scope's one cell, as requests of the documents' lane programs
+    /// at the state `u`, and where their columns hold what the solve sets and
+    /// reads (`kept` from the last one). `None` where an evaluation cannot be
+    /// a lane.
+    pub(crate) fn solve_columns<T: Scalar>(
+        &self,
+        dofs: &[usize],
+        selection: &crate::operator::EntrySelection,
+        u: &[T],
+        p: &[f64],
+        t: f64,
+        kept: Option<&Arc<SolveColumns>>,
+    ) -> Option<(Arc<SolveColumns>, [crate::lanes::Request; 2])> {
+        if crate::lanes::in_round() || crate::lanes::node_stopped().is_some() {
+            return None;
+        }
+        let docs = [
+            self.rhs_doc(p),
+            self.jacobian.as_ref().map(|_| self.jac_doc(p))?,
+        ];
+        let cell = cell_scope()?.1;
+        // An evaluation that is only collected leaves what it reads.
+        let request = |doc: &Document| {
+            let scope = doc.scope_cells()?;
+            let mut all = crate::lanes::collect(|| {
+                let _ = doc.eval_resolved_scope(u, p, t, Some(scope), |_| ());
+            });
+            let one = all.pop().filter(|_| all.is_empty())?;
+            Some((one.lanes()?, one))
+        };
+        let ((la, a), (lb, b)) = (request(docs[0])?, request(docs[1])?);
+        if let Some(c) = kept {
+            if Arc::ptr_eq(&c.docs[0].lanes, &la)
+                && Arc::ptr_eq(&c.docs[1].lanes, &lb)
+                && c.cell[..] == cell[..]
+            {
+                return Some((Arc::clone(c), [a, b]));
+            }
+        }
+        let of = |doc: &Document, lanes: &Arc<crate::lanes::CellLanes>| {
+            let (at, out) = lanes.positions(&cell);
+            let mut unknowns = Vec::new();
+            for (j, slot) in doc.prog.read_slots() {
+                if let (Ok(i), Some(&k)) = (dofs.binary_search(&j), at.get(&slot)) {
+                    unknowns.push((k, i));
+                }
+            }
+            let doc = SolveColumn {
+                lanes: Arc::clone(lanes),
+                unknowns,
+            };
+            (doc, out)
+        };
+        let ((da, oa), (db, ob)) = (of(docs[0], &la), of(docs[1], &lb));
+        let runs = docs[0].scoped_write_runs(&self.rhs_writes)?;
+        let mut rows = Vec::new();
+        for &(start, off, len) in runs.iter().flat_map(|r| r.iter()) {
+            for e in 0..len {
+                if let Ok(i) = dofs.binary_search(&(start + e)) {
+                    rows.push((i, *oa.get(&(off + e))?));
+                }
+            }
+        }
+        let all = selection.whole.get_or_init(|| self.points_in(dofs));
+        let scope = docs[1].scope_cells()?;
+        let at = self.scoped_entries(dofs, all, Some(selection), &scope);
+        let entries = (at.as_deref().unwrap_or(all).iter())
+            .map(|&(i, r, c)| Some((*ob.get(&self.points[i].0)?, r, c)))
+            .collect::<Option<Vec<_>>>()?;
+        let columns = Arc::new(SolveColumns {
+            cell: cell.to_vec(),
+            docs: [da, db],
+            rows,
+            entries,
+        });
+        Some((columns, [a, b]))
     }
 
     /// For `static_block_lu` (D246) on a `block_diagonal` leaf over `dofs`

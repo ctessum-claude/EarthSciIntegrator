@@ -4304,7 +4304,7 @@ struct SolveAt<'b, T: Scalar> {
 
 struct Exec<'a, 's, T: Scalar> {
     /// The solve of the next node, when the direct driver has begun it.
-    started: Option<SolveStart>,
+    started: Option<SolveStart<'a>>,
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
     /// The revised initial state used as the default for algebraic solves
@@ -4639,8 +4639,10 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Begins the solve node `idx` for the lanes' relaxation kernel
     /// ([`crate::algebraic::start_solve`]).
-    fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart {
-        let s = &self.sched.solves[idx];
+    fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart<'a> {
+        let sched: &'a Schedule<T> = self.sched;
+        let s = &sched.solves[idx];
+        // The kernel takes solves on the state itself.
         self.solve_at(idx, u, t0, true, |a| {
             crate::algebraic::start_solve(
                 a.r,
