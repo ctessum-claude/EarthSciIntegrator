@@ -263,6 +263,9 @@ struct DocStats {
     evaluations: u64,
     served: u64,
     seconds: f64,
+    /// Calls of several lanes that failed, and their lanes evaluated alone.
+    failed_calls: u64,
+    lanes_alone: u64,
 }
 
 #[derive(Debug)]
@@ -482,6 +485,25 @@ fn timed_document<R>(
         record_document(name, at, served, dt);
     }
     r
+}
+
+/// Counts a failed call of several lanes of the document `name`.
+pub(crate) fn failed_call(name: &str) {
+    if active() {
+        update_lanes(name, |d| d.failed_calls += 1);
+    }
+}
+
+/// Counts `n` lanes of failed calls of the document `name`, evaluated alone.
+pub(crate) fn lanes_alone(name: &str, n: usize) {
+    if active() {
+        update_lanes(name, |d| d.lanes_alone += n as u64);
+    }
+}
+
+fn update_lanes(name: &str, f: impl FnOnce(&mut DocStats)) {
+    let mut t = table();
+    f(&mut t.documents.entry(name.to_string()).or_default()[At::Lanes as usize]);
 }
 
 fn record_document(name: &str, at: At, served: usize, dt: f64) {
@@ -750,13 +772,18 @@ pub fn report() -> Value {
             if d.evaluations == 0 {
                 continue;
             }
-            documents.push(json!({
+            let mut row = json!({
                 "document": name,
                 "at": at.name(),
                 "evaluations": d.evaluations,
                 "served": d.served,
                 "seconds": secs(d.seconds),
-            }));
+            });
+            if d.failed_calls > 0 {
+                row["failed_calls"] = json!(d.failed_calls);
+                row["lanes_alone"] = json!(d.lanes_alone);
+            }
+            documents.push(row);
         }
     }
     let mut run = Map::new();
@@ -1010,6 +1037,13 @@ pub fn format_table(r: &Value) -> String {
                 s.map_or("-".into(), |x| format!("{x:.3}")),
                 s.map_or("-".into(), |x| format!("{:.4}", 1e3 * x / n.max(1) as f64)),
             );
+            if u(&d["failed_calls"]) > 0 {
+                let (calls, lanes) = (u(&d["failed_calls"]), u(&d["lanes_alone"]));
+                let _ = writeln!(
+                    o,
+                    "    {calls} calls of several lanes failed; {lanes} lanes evaluated alone"
+                );
+            }
         }
     }
     o

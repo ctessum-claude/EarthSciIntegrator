@@ -5224,24 +5224,24 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                 // The thread's one copy of the start state, which its
                 // batches' lanes share (lockstep::batch).
                 let mut uu = u0.to_vec();
-                let model = std::cell::RefCell::new(&mut uu[..]);
                 while let Some(batch) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let started = crate::clock::Stopwatch::start();
                     let done = match ls {
-                        lockstep::Lockstep::Leaves(leaves) => lockstep::batch(
-                            &seed,
-                            groups,
-                            leaves,
-                            batch,
-                            sets,
-                            spec(),
-                            u0,
-                            &model,
-                            persist,
-                            t0,
-                            t1,
-                            &first_failed,
-                        ),
+                        lockstep::Lockstep::Leaves(leaves) => {
+                            let batch: Vec<_> = batch.iter().map(|&g| (0, g)).collect();
+                            let mut column = [lockstep::BatchColumn {
+                                seed: &seed,
+                                u0,
+                                model: &mut uu,
+                                persist,
+                                first_failed: &first_failed,
+                            }];
+                            let column = &mut column;
+                            lockstep::batch(column, groups, leaves, &batch, sets, spec(), t0, t1)
+                                .into_iter()
+                                .map(|(_, g, done, runs)| (g, done, runs))
+                                .collect()
+                        }
                         lockstep::Lockstep::Nodes => lockstep::node_batch(
                             &seed,
                             groups,
@@ -5250,35 +5250,44 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                             spec(),
                             after,
                             u0,
-                            &model,
+                            &std::cell::RefCell::new(&mut uu[..]),
                             persist,
                             t0,
                             t1,
                             &first_failed,
                         ),
-                        lockstep::Lockstep::Trials { compact } => trial_lanes::trial_batch(
-                            &seed,
-                            groups,
-                            batch,
-                            cap,
-                            sets,
-                            limit,
-                            after,
-                            tolerance.expect("checked by lockstep_trials"),
-                            *compact,
-                            u0,
-                            &model,
-                            persist,
-                            t0,
-                            t1,
-                            &first_failed,
-                        ),
+                        lockstep::Lockstep::Trials { compact } => {
+                            let batch: Vec<_> = batch.iter().map(|&g| (0, g)).collect();
+                            let mut column = [lockstep::BatchColumn {
+                                seed: &seed,
+                                u0,
+                                model: &mut uu,
+                                persist,
+                                first_failed: &first_failed,
+                            }];
+                            trial_lanes::trial_batch(
+                                &mut column,
+                                groups,
+                                &batch,
+                                cap,
+                                sets,
+                                limit,
+                                after,
+                                tolerance.expect("checked by lockstep_trials"),
+                                *compact,
+                                t0,
+                                t1,
+                            )
+                            .into_iter()
+                            .map(|(_, g, done, runs)| (g, done, runs))
+                            .collect()
+                        }
                         lockstep::Lockstep::Direct { compact } => {
                             let batch: Vec<_> = batch.iter().map(|&g| (0, g)).collect();
                             let mut column = [lockstep::BatchColumn {
                                 seed: &seed,
                                 u0,
-                                model: &mut model.borrow_mut(),
+                                model: &mut uu,
                                 persist,
                                 first_failed: &first_failed,
                             }];
@@ -8163,10 +8172,10 @@ fn walk_columns<T: Scalar>(
             Ok(())
         })?;
         match (child, together) {
-            (SNode::Solve { idx, .. }, Some(compact)) => {
+            (SNode::Solve { idx, .. }, Some(lockstep::Lockstep::Direct { compact })) => {
                 solves_of_columns(child, *idx, lanes, &entries, compact, t0, t1)?
             }
-            (_, Some(compact)) => groups_of_columns(child, lanes, compact, t0, t1)?,
+            (_, Some(lockstep)) => groups_of_columns(child, lanes, &lockstep, t0, t1)?,
             (_, None) => walk_columns(child, 0..child.children(), lanes, t0, t1)?,
         }
         let mut entries = entries.into_iter();
@@ -8179,10 +8188,13 @@ fn walk_columns<T: Scalar>(
 }
 
 /// Whether every column's invocation of `node` shares calls with the others',
-/// on one thread: the groups of a grouped subcycle in one batch of the direct
-/// driver, where the groups of a column run in one, and the passes of a
-/// relaxation ([`solves_of_columns`]). The value is the driver's `compact`.
-fn columns_together<T: Scalar>(node: &SNode, lanes: &[ColumnLane<'_, T>]) -> Option<bool> {
+/// on one thread: the groups of a grouped subcycle in one batch, of the direct
+/// driver or of leaves in lock step, where the groups of a column run in one,
+/// and the passes of a relaxation ([`solves_of_columns`]).
+fn columns_together<T: Scalar>(
+    node: &SNode,
+    lanes: &[ColumnLane<'_, T>],
+) -> Option<lockstep::Lockstep> {
     let ex = &lanes.first().filter(|_| lanes.len() > 1)?.ex;
     let lockstep = match node {
         SNode::Solve { idx, .. } => {
@@ -8211,10 +8223,7 @@ fn columns_together<T: Scalar>(node: &SNode, lanes: &[ColumnLane<'_, T>]) -> Opt
         }
         _ => return None,
     };
-    match lockstep {
-        lockstep::Lockstep::Direct { compact } => Some(compact),
-        _ => None,
-    }
+    (!matches!(lockstep, lockstep::Lockstep::Nodes)).then_some(lockstep)
 }
 
 /// Runs the solve `node`, a relaxation over the whole column, for every lane
@@ -8257,11 +8266,11 @@ fn solves_of_columns<T: Scalar>(
 }
 
 /// Runs the grouped subcycle `node` for every lane as [`Exec::exec_node`]
-/// does for one, the groups of all columns in one batch of the direct driver.
+/// does for one, the groups of all columns in one batch.
 fn groups_of_columns<T: Scalar>(
     node: &SNode,
     lanes: &mut [ColumnLane<'_, T>],
-    compact: bool,
+    lockstep: &lockstep::Lockstep,
     t0: f64,
     t1: f64,
 ) -> Result<(), (usize, Error)> {
@@ -8271,7 +8280,7 @@ fn groups_of_columns<T: Scalar>(
         groups,
         limits,
         after,
-        ..
+        tolerance,
     } = node
     else {
         unreachable!("columns_together takes grouped subcycles only");
@@ -8300,7 +8309,9 @@ fn groups_of_columns<T: Scalar>(
         .collect();
     {
         let sched = lanes[0].ex.sched;
-        let spec = &sched.limits[limits.expect("checked by columns_together")];
+        let limit = limits.map(|k| &sched.limits[k]);
+        let spec = || limit.expect("checked by columns_together");
+        let (_, width) = lanes[0].ex.group_shape(groups);
         let seeds: Vec<_> = lanes.iter().map(|lane| lane.ex.group_seed()).collect();
         let mut models: Vec<Vec<T>> = lanes.iter().map(|lane| lane.u.to_vec()).collect();
         let mut columns: Vec<_> = (lanes.iter().zip(&seeds))
@@ -8318,17 +8329,37 @@ fn groups_of_columns<T: Scalar>(
         let batch: Vec<_> = (0..lanes.len())
             .flat_map(|c| (0..groups.len()).map(move |g| (c, g)))
             .collect();
-        let ran = lockstep::direct_batch(
-            &mut columns,
-            groups,
-            &batch,
-            sets,
-            spec,
-            *after,
-            compact,
-            t0,
-            t1,
-        );
+        let columns = &mut columns;
+        let ran = match lockstep {
+            lockstep::Lockstep::Leaves(leaves) => {
+                lockstep::batch(columns, groups, leaves, &batch, sets, spec(), t0, t1)
+            }
+            lockstep::Lockstep::Direct { compact } => lockstep::direct_batch(
+                columns,
+                groups,
+                &batch,
+                sets,
+                spec(),
+                *after,
+                *compact,
+                t0,
+                t1,
+            ),
+            // A group that is done gives its place to the next; a batch of
+            // one width has a place for each group.
+            lockstep::Lockstep::Trials { compact } => {
+                let places = if *compact {
+                    width * lanes.len()
+                } else {
+                    batch.len()
+                };
+                let tol = tolerance.as_ref().expect("checked by lockstep_trials");
+                trial_lanes::trial_batch(
+                    columns, groups, &batch, places, sets, limit, *after, tol, *compact, t0, t1,
+                )
+            }
+            lockstep::Lockstep::Nodes => unreachable!("not taken by columns_together"),
+        };
         for (c, g, d, _) in ran {
             done[c][g] = Some(d);
         }

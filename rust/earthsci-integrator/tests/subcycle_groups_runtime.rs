@@ -1277,6 +1277,222 @@ fn lockstep_lanes_match_groups_alone() {
     );
 }
 
+/// The levels of several columns of a lifted run are lanes of one batch of an
+/// adaptive leaf (D232), the columns' rates unlike: the run has the bits, the
+/// steps and the rejections of each column run alone with every group alone.
+/// A lane keeps its own step length and error norm, so the same level of two
+/// columns rejects different attempts. Calls hold more lanes than a column has
+/// groups. A shared call that fails gives every lane the outcome of its own
+/// call (spec/partitioning.md §3.1 rule 5): one level of one column, whose
+/// evaluation fails at the end of its first attempt, rejects that attempt and
+/// goes on, as it does alone, and the other lanes are not touched. A column
+/// that cannot go on ends the run with the error it has alone.
+#[test]
+fn leaves_of_several_columns_share_calls() {
+    let _hook = REFUSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    use earthsci_integrator::lanes::{FAILED_CALLS, GROUP_CALL_OBSERVER};
+    use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
+    use std::sync::atomic::Ordering::Relaxed;
+    thread_local! {
+        static WIDEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    const X: usize = 4;
+    const N: usize = 10;
+    let kpp = json!({"controller": "KPP", "dt0": 0.6, "reltol": 1e-3, "abstol": 1e-6,
+        "dt_scope": "global"});
+    let pi = json!({"reltol": 1e-4, "abstol": 1e-8, "dt_scope": "global"});
+    let max = json!({"max": 1.5});
+    let own = json!({"name": "lim", "expr": {"op": "/", "args": [40, "Box.r"]}});
+    let rates: Vec<Vec<f64>> = (0..X)
+        .map(|x| {
+            (lockstep_rates(N).iter())
+                .map(|r| r * 1.7f64.powi(x as i32))
+                .collect()
+        })
+        .collect();
+    let mut few = kpp.clone();
+    few["maxiters"] = json!(9);
+    // Where the fault case's evaluation fails: a mild rate, whose first
+    // attempt is accepted otherwise.
+    const FAULT: (usize, usize) = (1, 0);
+    // Looks an entry up that its table does not have, at one rate and time.
+    let faulty = |dir: &Path| {
+        let path = dir.join("model.esm");
+        let mut model: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        model["index_sets"]["class"] = json!({"kind": "interval", "size": 2});
+        let of = &mut model["models"]["Box"];
+        of["variables"]["table"] =
+            json!({"type": "parameter", "shape": ["class"], "default": [0.0, 1.0]});
+        let near = |x: Value, at: f64, by: f64| {
+            json!({"op": "<", "args": [{"op": "abs", "args": [
+                {"op": "-", "args": [x, at]}]}, by]})
+        };
+        let rate = rates[FAULT.0][FAULT.1];
+        let at = near(
+            json!({"op": "index", "args": ["r", "i"]}),
+            rate,
+            rate / 100.0,
+        );
+        let at = json!({"op": "and", "args": [at, near(json!("t"), 0.6, 0.01)]});
+        let rhs = &mut of["equations"][1]["rhs"]["expr"];
+        *rhs = json!({"op": "+", "args": [rhs.take(), {"op": "index", "args": ["table",
+            {"op": "floor", "args": [{"op": "ifelse", "args": [at, 3, 1]}]}]}]});
+        std::fs::write(path, serde_json::to_vec(&model).unwrap()).unwrap();
+    };
+    let mut plain = Vec::new();
+    for (case, alg, control, limit) in [
+        ("kpp_max", "KPP_Rodas3", kpp.clone(), max.clone()),
+        ("fault", "KPP_Rodas3", kpp.clone(), max.clone()),
+        ("kpp_own", "KPP_Rodas3", kpp, own),
+        ("rodas4_max", "Rodas4", pi, max.clone()),
+        ("fails", "KPP_Rodas3", few, max),
+    ] {
+        // Each column as a run of its own, for its groups' steps.
+        let (counts, ends): (Vec<_>, Vec<_>) = (rates.iter().enumerate())
+            .map(|(x, r)| {
+                let test = format!("lockstep_columns_{case}_{x}");
+                let path = lockstep_inputs(&test, r, alg, control.clone(), limit.clone());
+                if case == "fault" {
+                    faulty(path.parent().unwrap());
+                }
+                let dir = scratch(&["lockstep_columns", case, &x.to_string()]);
+                match try_run_batches(&path, &dir, 1, Some(1), false).0 {
+                    Ok(run) => (leaf_counts(&run), run.outputs.last().unwrap().1.clone()),
+                    Err(e) if case == "fails" => {
+                        assert!(e.to_string().contains("MaxIters"), "{e}");
+                        Default::default()
+                    }
+                    Err(e) => panic!("{case}: {e}"),
+                }
+            })
+            .unzip();
+        if case == "kpp_max" {
+            plain = ends;
+        } else if case == "fault" {
+            // The attempt that fails is rejected, and other steps are taken.
+            assert!(counts[FAULT.0][FAULT.1].1 > 0, "{counts:?}");
+            for (x, (a, b)) in plain.iter().zip(&ends).enumerate() {
+                for (k, (a, b)) in a.iter().zip(b).enumerate() {
+                    let at = (x, k % N);
+                    assert_eq!(a.to_bits() != b.to_bits(), at == FAULT, "{at:?}");
+                }
+            }
+        }
+        assert!(
+            case == "fails" || (counts[0].iter().zip(&counts[X - 1])).any(|(a, b)| a.1 != b.1),
+            "{case}: the columns reject alike: {counts:?}"
+        );
+        let test = format!("lockstep_columns_{case}");
+        let path = lockstep_inputs(&test, &rates[0], alg, control, limit);
+        let dir = path.parent().unwrap();
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+        };
+        if case == "fault" {
+            faulty(dir);
+        }
+        let mut column = read("model.esm");
+        column.as_object_mut().unwrap().remove("solver");
+        let mut sets = column["index_sets"].clone();
+        sets["x"] = json!({"kind": "interval", "size": X});
+        let host = json!({
+            "esm": "2.6.0", "metadata": {"name": "Host"}, "index_sets": sets,
+            "models": {
+                "Box": {"ref": "./column.esm", "model": "Box", "lift_over": ["x"]},
+                "Surface": {"variables": {"r": {"type": "parameter", "shape": ["x", "cell"],
+                    "default": rates}}, "equations": []}
+            },
+            "coupling": [{"type": "variable_map", "transform": "param_to_var",
+                "from": "Surface.r", "to": "Box.r"}]
+        });
+        let mut rc = read("run.json");
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["model"] = json!("host.esm");
+        rc["lifts"] = json!("recorded");
+        rc["time"] = json!({"start": 0, "duration": 8});
+        for (name, v) in [
+            ("column.esm", &column),
+            ("host.esm", &host),
+            ("lifted.json", &rc),
+        ] {
+            std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
+        }
+        let files = plan(&dir.join("lifted.json"), &Options::default(), &AstDiffBands)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .files()
+            .unwrap();
+        let arrays = ["Box.r".to_string()];
+        let loaded =
+            load_lifted_plan_files_with_array_inputs::<f64>(&files, &Default::default(), &arrays)
+                .unwrap();
+        let mut spec = LiftedSpec::new(loaded, None).unwrap();
+        let result = |spec: &LiftedSpec<f64>| {
+            let run = spec.forward().unwrap_or_else(|e| panic!("{case}: {e}"));
+            let bits: Vec<Vec<u64>> = (run.outputs.iter())
+                .map(|(_, u)| u.iter().map(|x| x.to_bits()).collect())
+                .collect();
+            (bits, run.accepted, run.rejected, run.rhs_calls)
+        };
+        spec.spec.set_lanes(1);
+        if case == "fails" {
+            let error = |spec: &LiftedSpec<f64>| spec.forward().map(|_| ()).expect_err(case);
+            let alone = error(&spec);
+            spec.spec.set_lanes(64);
+            spec.spec.set_min_lockstep_lanes(2);
+            for chunk in [1, 3, X] {
+                spec.set_chunk(chunk);
+                assert_eq!(error(&spec), alone, "{chunk} columns");
+            }
+            continue;
+        }
+        let alone = result(&spec);
+        let sum = |f: fn(&(u64, u64)) -> u64| -> u64 { counts.iter().flatten().map(f).sum() };
+        assert_eq!((alone.1, alone.2), (sum(|c| c.0), sum(|c| c.1)), "{case}");
+        spec.spec.set_lanes(64);
+        spec.spec.set_min_lockstep_lanes(2);
+        for chunk in [1, 3, X] {
+            spec.set_chunk(chunk);
+            WIDEST.set(0);
+            GROUP_CALL_OBSERVER.set(Some(|width, _, _| {
+                WIDEST.set(WIDEST.get().max(width));
+            }));
+            FAILED_CALLS.set((0, 0, 0));
+            let run = result(&spec);
+            GROUP_CALL_OBSERVER.set(None);
+            assert_eq!(run, alone, "{case}, {chunk} columns");
+            let (calls, lanes, again) = FAILED_CALLS.get();
+            let what = format!("{case}, {chunk} columns: {calls} calls of {lanes} lanes failed");
+            if case != "fault" {
+                assert_eq!((calls, lanes, again), (0, 0, 0), "{what}");
+            } else if chunk > 1 {
+                // The two stages at the end of the first attempt.
+                assert_eq!((calls, lanes), (2, again), "{what}");
+            } else {
+                assert!(calls >= 2 && again > 0, "{what}, {again} again alone");
+            }
+            let widest = WIDEST.get();
+            assert_eq!(
+                widest,
+                chunk * N,
+                "{case}, {chunk} columns: the widest call"
+            );
+        }
+        // Every shared call with the third level refused: the same run.
+        FAILED_CALLS.set((0, 0, 0));
+        earthsci_integrator::lanes::TEST_REFUSE_CELL.store(3, Relaxed);
+        let refused = result(&spec);
+        earthsci_integrator::lanes::TEST_REFUSE_CELL.store(0, Relaxed);
+        assert_eq!(refused, alone, "{case}: refused calls");
+        let (calls, lanes, again) = FAILED_CALLS.get();
+        // Lanes of one column alone may share a call again first, those at
+        // one time.
+        assert!(
+            calls > 0 && again > 0 && again <= lanes,
+            "{case}: {calls} calls of {lanes} lanes failed, {again} again alone"
+        );
+    }
+}
+
 /// The sizes of the calls that serve lanes together change no bit, padded
 /// calls (every size but 1) included.
 #[test]

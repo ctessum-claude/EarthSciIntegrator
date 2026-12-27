@@ -14,10 +14,11 @@
 //! lanes ([`earthsci_integrator_solvers::ros_lanes`]), and any other node is
 //! each lane's own.
 //!
-//! The lanes work in one model state, each on its group's elements
-//! (spec/methods.md §18.5). A lane keeps its trials' scopes, persistent
+//! The groups may be of several columns of a chunk, which start, run and end
+//! apart like the groups of one. The lanes of a column work in one model
+//! state, each on its group's elements (spec/methods.md §18.5). A lane keeps its trials' scopes, persistent
 //! state, parameters and records, and the groups are merged in group order
-//! (D208), so the result is the one of the groups run one after another,
+//! (D208), column by column, so the result is the one of the groups run one after another,
 //! bit for bit. A call holds the lanes at the position and a group that is
 //! done gives its place to the next (`compact`), or it has the batch's
 //! width whichever lanes are there: the second is the meaning, the first
@@ -28,6 +29,7 @@ use crate::leaf::lanes::{HostLanes, LaneLeaf, LaneNext};
 use crate::planned::wide::{WidePoint, WideResults, WideScope};
 use crate::planned::{CellScope, PlannedFrozen, PlannedMap};
 use crate::trials::Phase;
+use lockstep::LaneDone;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -72,8 +74,9 @@ impl Drop for Active<'_> {
     }
 }
 
-/// The lane of a place: a group in its trials.
+/// The lane of a place: a group of a column in its trials.
 struct Lane<'t, 'p: 't, T: Scalar> {
+    c: usize,
     g: usize,
     trials: TrialLane<'t, 'p, T>,
     ex: Exec<'p, 'p, T>,
@@ -152,19 +155,26 @@ impl<T: Scalar> Exec<'_, '_, T> {
     }
 }
 
+/// What the lanes of a column share: a [`lockstep::BatchColumn`], whose model
+/// state each writes in turn.
+struct Column<'m, T: Scalar> {
+    seed: &'m ExecSeed<'m, T>,
+    u0: &'m [T],
+    model: RefCell<&'m mut [T]>,
+    first_failed: &'m AtomicUsize,
+}
+
 /// The places of a batch and what their lanes share.
 struct Places<'t, 'p: 't, 'm, T: Scalar> {
-    seed: &'m ExecSeed<'m, T>,
+    sched: &'m Schedule<T>,
+    columns: &'m [Column<'m, T>],
     groups: &'t [GroupRun],
     sets: &'t Arc<[String]>,
     spec: Option<&'t LimitSpec>,
-    model: &'m RefCell<&'m mut [T]>,
-    u0: &'t [T],
-    first_failed: &'m AtomicUsize,
     compact: bool,
     lanes: Vec<Option<Lane<'t, 'p, T>>>,
     parked: Vec<RefCell<Parked>>,
-    done: Vec<(usize, GroupDone<T>, u64)>,
+    done: Vec<LaneDone<T>>,
 }
 
 impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
@@ -190,11 +200,12 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         (from, k): (&Rc<Vec<WideResults>>, usize),
         f: impl FnOnce(&mut Lane<'t, 'p, T>, &mut [T]) -> Result<R, Error>,
     ) -> (Result<R, Error>, Option<Error>) {
+        let columns = self.columns;
         let lane = self.lanes[place].as_mut().expect("a lane at the position");
         let _active = Active::enter(&self.parked[place], self.sets, &self.groups[lane.g]);
         let r = {
             let _wide = WideScope::enter(from, k);
-            f(lane, &mut self.model.borrow_mut())
+            f(lane, &mut columns[lane.c].model.borrow_mut())
         };
         let fault = lockstep::shared_fault(from, k, r.is_ok());
         (r, fault)
@@ -220,6 +231,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         let lane = self.lanes[place].take().expect("a lane that ends");
         let _active = Active::enter(&self.parked[place], self.sets, &self.groups[lane.g]);
         let Lane {
+            c,
             g,
             trials,
             ex,
@@ -227,9 +239,10 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             runs,
             ..
         } = lane;
-        let m: &mut [T] = &mut self.model.borrow_mut();
+        let column = &self.columns[c];
+        let m: &mut [T] = &mut column.model.borrow_mut();
         if r.is_err() {
-            self.first_failed.fetch_min(g, Ordering::Relaxed);
+            column.first_failed.fetch_min(g, Ordering::Relaxed);
             if begun {
                 // A trial's error leaves the trial's start.
                 trials.to_start(m);
@@ -243,10 +256,10 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             .collect();
         let writes = self.groups[g].writes.as_deref();
         let values = (writes.expect("checked by the caller").iter())
-            .map(|&j| std::mem::replace(&mut m[j], self.u0[j]))
+            .map(|&j| std::mem::replace(&mut m[j], column.u0[j]))
             .collect();
         self.done
-            .push((g, ex.group_done(n, values, persist), runs.max(1)));
+            .push((c, g, ex.group_done(n, values, persist), runs.max(1)));
     }
 
     /// The documents that the lanes `places` evaluate at `at`, a position
@@ -258,7 +271,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             At::Rest(i) | At::Lead(i) => match &first.set.nodes().0[i] {
                 SNode::Map { idx, .. } => {
                     maps = true;
-                    let map = &self.seed.sched.maps[*idx];
+                    let map = &self.sched.maps[*idx];
                     (map.binds.is_empty() && map.only.is_some())
                         .then(|| PlannedMap::of(map.op.as_ref())?.wide())
                         .flatten()
@@ -268,7 +281,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                 // A solve's first evaluation: its frozen documents at the
                 // state it starts from.
                 SNode::Solve { idx, .. } => {
-                    let solve = &self.seed.sched.solves[*idx];
+                    let solve = &self.sched.solves[*idx];
                     (solve.info.frozen.as_ref())
                         .filter(|_| !solve.warm_initial)
                         .and_then(|f| PlannedFrozen::of(f.0.as_ref()))
@@ -291,7 +304,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             return Rc::default();
         }
         let store = crate::handed::Store::default();
-        let u = self.model.borrow();
+        let models: Vec<_> = self.columns.iter().map(|c| c.model.borrow()).collect();
         let points: Vec<WidePoint<'_, T>> = (places.iter())
             .map(|&p| {
                 let lane = self.lane(p);
@@ -301,9 +314,9 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                     _ => None,
                 };
                 WidePoint {
-                    column: 0,
+                    column: lane.c,
                     group: lane.g,
-                    u: &u[..],
+                    u: &models[lane.c][..],
                     cell: cell.unwrap_or(&self.groups[lane.g].cells),
                     p: &lane.ex.p,
                     t: if maps { t.max(lane.ex.min_map_time) } else { t },
@@ -382,7 +395,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         let SNode::Solve { idx, .. } = &set.nodes().0[i] else {
             return None;
         };
-        let solve = &self.seed.sched.solves[*idx];
+        let solve = &self.sched.solves[*idx];
         let method = &solve.method;
         if set.whole || !crate::algebraic::iterates_in_lanes(method) {
             return None;
@@ -412,7 +425,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             t: f64,
             to: f64,
         }
-        let (seed, model) = (self.seed, self.model);
+        let (sched, columns) = (self.sched, self.columns);
         let gs: Vec<usize> = places.iter().map(|&p| self.lane(p).g).collect();
         let (parked, sets, groups) = (&self.parked, self.sets, self.groups);
         let scope = |n: usize| Active::enter(&parked[places[n]], sets, &groups[gs[n]]);
@@ -424,7 +437,8 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             let SNode::Leaf { idx, .. } = lane.trials.set.nodes().0[i] else {
                 unreachable!("the groups' children are alike");
             };
-            let leaf = &seed.sched.leaves[idx];
+            let leaf = &sched.leaves[idx];
+            let Column { seed, model, .. } = &columns[lane.c];
             let (t, to) = lane.trials.d.span();
             let ex = &mut lane.ex;
             let path = ex.path(&leaf.id);
@@ -455,7 +469,7 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                 }
             });
         }
-        let LeafMethod::Ros(method, _) = &seed.sched.leaves[of[0].idx].method else {
+        let LeafMethod::Ros(method, _) = &sched.leaves[of[0].idx].method else {
             unreachable!("checked by lockstep_trials")
         };
         loop {
@@ -488,8 +502,9 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
         }
         for (n, (run, of)) in runs.into_iter().zip(of).enumerate() {
             let Some(run) = run else { continue };
-            let leaf = &seed.sched.leaves[of.idx];
-            let ex = &mut self.lanes[places[n]].as_mut().expect("at the leaf").ex;
+            let leaf = &sched.leaves[of.idx];
+            let lane = self.lanes[places[n]].as_mut().expect("at the leaf");
+            let (model, ex) = (&columns[lane.c].model, &mut lane.ex);
             let mut x = vec![T::from_f64(0.0); leaf.dofs.len()];
             let (out, persist) = run.end(&mut x);
             let slot = of.idx - ex.persist_start;
@@ -504,35 +519,42 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
 }
 
 /// Runs the groups `batch` of a grouped subcycle under `tol` over
-/// `[t0, t1]` on the calling thread, at most `places` at a time, each from
-/// the state `u0` and the persistent state `persist0`. `model` is the
-/// thread's copy of `u0`. Returns each group's run as D208's threads leave
-/// it, with its runs of nodes. A group after the first failed one
-/// (`first_failed`) stops at its next trial or never starts.
+/// `[t0, t1]` on the calling thread, each a column of `columns` and a group,
+/// at most `places` at a time, each from its column's state and persistent
+/// state. Returns each group's run as D208's threads leave it, with its runs
+/// of nodes. A group after its column's first failed one (`first_failed`)
+/// stops at its next trial or never starts.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn trial_batch<'m, T: Scalar>(
-    seed: &'m ExecSeed<'m, T>,
+pub(super) fn trial_batch<T: Scalar>(
+    columns: &mut [lockstep::BatchColumn<'_, T>],
     groups: &[GroupRun],
-    batch: &[usize],
+    batch: &[(usize, usize)],
     places: usize,
     sets: &Arc<[String]>,
     spec: Option<&LimitSpec>,
     after: usize,
     tol: &GroupTolerance,
     compact: bool,
-    u0: &[T],
-    model: &'m RefCell<&'m mut [T]>,
-    persist0: &[LeafPersist],
     t0: f64,
     t1: f64,
-    first_failed: &'m AtomicUsize,
-) -> Vec<(usize, GroupDone<T>, u64)> {
+) -> Vec<LaneDone<T>> {
+    let Some(sched) = columns.first().map(|c| c.seed.sched) else {
+        return Vec::new();
+    };
     let mut persists: Vec<(usize, Vec<LeafPersist>)> = (batch.iter())
-        .map(|&g| lockstep::node_persist(persist0, &groups[g].leaves))
+        .map(|&(c, g)| lockstep::node_persist(columns[c].persist, &groups[g].leaves))
+        .collect();
+    let columns: Vec<_> = (columns.iter_mut())
+        .map(|c| Column {
+            seed: c.seed,
+            u0: c.u0,
+            model: RefCell::new(&mut *c.model),
+            first_failed: c.first_failed,
+        })
         .collect();
     let mut waiting = persists.iter_mut().zip(batch);
     let places = places.min(batch.len());
-    let len = batch.first().map_or(0, |&g| match &groups[g].child {
+    let len = batch.first().map_or(0, |&(_, g)| match &groups[g].child {
         SNode::Sequence { children, .. } => children.len(),
         _ => 1,
     });
@@ -542,13 +564,11 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         .chain([At::Regime, At::Limits])
         .collect();
     let mut run = Places {
-        seed,
+        sched,
+        columns: &columns,
         groups,
         sets,
         spec,
-        model,
-        u0,
-        first_failed,
         compact,
         lanes: (0..places).map(|_| None).collect(),
         parked: (0..places).map(|_| RefCell::default()).collect(),
@@ -558,20 +578,22 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         // An empty place takes the next group.
         for place in 0..places {
             while run.lanes[place].is_none() {
-                let Some(((start, persist), &g)) = waiting.next() else {
+                let Some(((start, persist), &(c, g))) = waiting.next() else {
                     break;
                 };
-                if first_failed.load(Ordering::Relaxed) < g {
+                let of = &columns[c];
+                if of.first_failed.load(Ordering::Relaxed) < g {
                     continue;
                 }
-                let mut ex = seed.exec(persist, Some((first_failed, g)));
+                let mut ex = of.seed.exec(persist, Some((of.first_failed, g)));
                 ex.persist_start = *start;
                 let gr = &groups[g];
                 let trials = {
                     let _active = Active::enter(&run.parked[place], sets, gr);
-                    TrialLane::new(&ex, gr, after, spec, g, tol, u0.len(), t0, t1, true)
+                    TrialLane::new(&ex, gr, after, spec, g, tol, of.u0.len(), t0, t1, true)
                 };
                 run.lanes[place] = Some(Lane {
+                    c,
                     g,
                     trials,
                     ex,
@@ -590,7 +612,8 @@ pub(super) fn trial_batch<'m, T: Scalar>(
         }
     }
     debug_assert!(
-        (model.borrow().iter().zip(u0)).all(|(a, b)| a.to_bits_u64() == b.to_bits_u64()),
+        (columns.iter()).all(|c| (c.model.borrow().iter().zip(c.u0))
+            .all(|(a, b)| a.to_bits_u64() == b.to_bits_u64())),
         "a group wrote outside its written DOFs"
     );
     run.done

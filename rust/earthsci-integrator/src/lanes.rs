@@ -957,8 +957,7 @@ impl LaneDoc {
                             }
                             continue;
                         }
-                        LANES_EVALUATED_ALONE
-                            .fetch_add(g.len(), std::sync::atomic::Ordering::Relaxed);
+                        count_alone(&self.label, g.len());
                         for (&l, r) in g.iter().zip(&part) {
                             res[l] = Some(
                                 self.eval_chunk(&mut s, std::slice::from_ref(r), d)
@@ -972,6 +971,29 @@ impl LaneDoc {
         }
         self.pool.lock().expect("lane pool").push(s);
         out
+    }
+
+    /// Whether the program takes `a` and `b`, at different times, in one call.
+    /// It refuses them before it evaluates anything.
+    fn takes_times(&self, a: &Request, b: &Request) -> bool {
+        let d = a.target.coords().len();
+        let mut s = self.scratch(d);
+        s.p.clear();
+        s.p.extend_from_slice(&a.inputs.p);
+        s.cells[..d].copy_from_slice(a.target.coords());
+        s.cells[d..2 * d].copy_from_slice(b.target.coords());
+        let r = self.lanes.eval_times_into(
+            &s.u,
+            &s.aux,
+            &s.p,
+            &[a.t, b.t],
+            &a.inputs.fs,
+            &s.cells[..2 * d],
+            2,
+            &mut s.du,
+            &mut s.ws,
+        );
+        !matches!(r, Err(earthsci_ast::RhsError::MixedTimes { .. }))
     }
 
     /// One lane-program call over `chunk` (at most `capacity` requests),
@@ -1027,6 +1049,7 @@ impl LaneDoc {
         read: usize,
         d: usize,
     ) -> Result<(), ChunkFault> {
+        let nb = chunk.len();
         let refuse = TEST_REFUSE_CELL.load(std::sync::atomic::Ordering::Relaxed);
         if refuse > 0
             && chunk.len() > 1
@@ -1034,13 +1057,13 @@ impl LaneDoc {
                 |r| matches!(&r.target, Target::Cells { cell, .. } if i64::from(cell[0]) == refuse),
             )
         {
+            count_failed(&self.label, read);
             return Err(ChunkFault {
                 text: format!("test: a batched call with cell {refuse} refused"),
                 mixed_times: false,
             });
         }
         let cap = self.lanes.capacity();
-        let nb = chunk.len();
         let mut ts = Vec::with_capacity(nb);
         // Padding lanes hold a copy of the first lane's inputs (spec/
         // partitioning.md §3.1 rule 2); the program repeats its cell and
@@ -1104,9 +1127,14 @@ impl LaneDoc {
                 &mut s.ws,
             )
         })
-        .map_err(|e| ChunkFault {
-            text: format!("EarthSciAST lane evaluation: {e}"),
-            mixed_times: matches!(e, earthsci_ast::RhsError::MixedTimes { .. }),
+        .map_err(|e| {
+            if nb > 1 {
+                count_failed(&self.label, read);
+            }
+            ChunkFault {
+                text: format!("EarthSciAST lane evaluation: {e}"),
+                mixed_times: matches!(e, earthsci_ast::RhsError::MixedTimes { .. }),
+            }
         })
     }
 }
@@ -1115,6 +1143,26 @@ impl LaneDoc {
 /// the process: how the tests see that the path was taken.
 pub static LANES_EVALUATED_ALONE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a failed call of `n` lanes of the document `label`, for the profile
+/// and the tests.
+fn count_failed(label: &str, n: usize) {
+    crate::profile::failed_call(label);
+    FAILED_CALLS.with(|c| {
+        let (calls, lanes, alone) = c.get();
+        c.set((calls + 1, lanes + n, alone));
+    });
+}
+
+/// Counts `n` lanes of failed calls of `label` that are evaluated again alone.
+fn count_alone(label: &str, n: usize) {
+    crate::profile::lanes_alone(label, n);
+    FAILED_CALLS.with(|c| {
+        let (calls, lanes, alone) = c.get();
+        c.set((calls, lanes, alone + n));
+    });
+    LANES_EVALUATED_ALONE.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// How many lanes of failed batched calls were served again in a call of
 /// lanes at one time, over the process.
@@ -1353,12 +1401,14 @@ impl Batcher {
 }
 
 /// Serves the evaluations `pending` (each a lane's request), one
-/// lane-program call per document, forcing set and parameter vector, each
-/// lane at its own time (U19); returns each request's output column, or why
-/// its evaluation failed, in `pending`'s order. Groups are in order of their
-/// first request and requests in lane order, so which lanes share a call is
-/// the same whoever serves them; a lane's value depends only on its own
-/// request either way (spec/partitioning.md §3.1 rules 4 and 5).
+/// lane-program call per document, forcing set and parameter vector, or for
+/// lanes of several columns whose differences the document's programs hold
+/// ([`CellLanes::share`]), each lane at its own time (U19); returns each
+/// request's output column, or why its evaluation failed, in `pending`'s
+/// order. Groups are in order of their first request and requests in lane
+/// order, so which lanes share a call is the same whoever serves them; a
+/// lane's value depends only on its own request either way (spec/
+/// partitioning.md §3.1 rules 4 and 5).
 fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>> {
     let mut order: Vec<usize> = (0..pending.len()).collect();
     order.sort_by_key(|&k| pending[k].0);
@@ -1367,13 +1417,38 @@ fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>
         let r = &pending[k].1;
         let same = |g: &Vec<usize>| {
             let q = &pending[g[0]].1;
-            q.target.same_document(&r.target) && q.shares_call(r)
+            q.target.same_document(&r.target)
+                && match &q.target {
+                    Target::Leaf { .. } => q.shares_call(r),
+                    Target::Cells { lanes, .. } => lanes.share(q, r),
+                }
         };
         match groups.iter_mut().find(|g| same(g)) {
             Some(g) => g.push(k),
             None => groups.push(vec![k]),
         }
     }
+    // Lanes at different times share a call only where the program takes them.
+    let groups = groups.into_iter().flat_map(|g| {
+        let first = &pending[g[0]].1;
+        let other = (g.iter()).find(|&&k| pending[k].1.t.to_bits() != first.t.to_bits());
+        let apart = match (&first.target, other) {
+            (Target::Cells { lanes, .. }, Some(&k)) => !lanes.takes_times(first, &pending[k].1),
+            _ => false,
+        };
+        if !apart {
+            return vec![g];
+        }
+        let mut by_time: Vec<Vec<usize>> = Vec::new();
+        for k in g {
+            let t = |k: usize| pending[k].1.t.to_bits();
+            match by_time.iter_mut().find(|h| t(h[0]) == t(k)) {
+                Some(h) => h.push(k),
+                None => by_time.push(vec![k]),
+            }
+        }
+        by_time
+    });
     let mut out: Vec<Option<Result<Vec<f64>, String>>> = (0..pending.len()).map(|_| None).collect();
     for g in groups {
         let first = &pending[g[0]].1;
@@ -1384,7 +1459,10 @@ fn serve_requests(pending: &[(usize, Request)]) -> Vec<Result<Vec<f64>, String>>
         let reqs: Vec<&Request> = g.iter().map(|&k| &pending[k].1).collect();
         let res = match &first.target {
             Target::Leaf { ops, doc, .. } => ops.doc(*doc).eval_requests(&reqs),
-            Target::Cells { lanes, .. } => lanes.eval_requests(&reqs),
+            Target::Cells { lanes, .. } if reqs.iter().all(|r| r.shares_call(first)) => {
+                lanes.eval_requests(&reqs)
+            }
+            Target::Cells { lanes, .. } => lanes.eval_columns(&reqs),
         };
         for (&k, col) in g.iter().zip(res) {
             out[k] = Some(col);
@@ -1603,6 +1681,8 @@ pub(crate) struct CellLanes {
     extents: Vec<(i64, i64)>,
     /// Set once a program has refused lanes at different times.
     one_time: std::sync::atomic::AtomicBool,
+    /// Whether a call takes lanes at different times, once it was asked.
+    times: std::sync::OnceLock<bool>,
     /// The programs whose lanes may differ in parameters and forcing.
     columns: Mutex<Columns>,
     /// The lanes that hold some of the document's parameters
@@ -2095,6 +2175,7 @@ impl CellLanes {
             axes,
             extents,
             one_time: std::sync::atomic::AtomicBool::new(false),
+            times: std::sync::OnceLock::new(),
             columns: Mutex::default(),
             holding: Mutex::default(),
         }))
@@ -2127,6 +2208,7 @@ impl CellLanes {
                 axes: self.axes.clone(),
                 extents: self.extents.clone(),
                 one_time: std::sync::atomic::AtomicBool::new(false),
+                times: std::sync::OnceLock::new(),
                 columns: Mutex::default(),
                 holding: Mutex::default(),
             })
@@ -2552,6 +2634,43 @@ impl CellLanes {
             .expect("the first size is built with the programs")
     }
 
+    /// Serves `reqs`, whose lanes may be of several columns, in shared calls.
+    /// The lanes of a failed one are evaluated again alone (spec/
+    /// partitioning.md §3.1 rule 5).
+    fn eval_columns(&self, reqs: &[&Request]) -> Vec<Result<Vec<f64>, String>> {
+        let mut out: Vec<_> = reqs.iter().map(|_| None).collect();
+        // At one time, or every lane alone below: serve_requests keeps apart
+        // the lanes a program takes at one time only.
+        let _ = self.eval_shared(reqs, &mut |l, column| {
+            if let Ok((du, stride, lane)) = column {
+                out[l] = Some(Ok(du[lane..].iter().step_by(stride).copied().collect()));
+            }
+        });
+        let alone = out.iter().filter(|r| r.is_none()).count();
+        if alone > 0 {
+            count_alone(&self.source.label, alone);
+        }
+        (out.into_iter().zip(reqs))
+            .map(|(r, q)| r.unwrap_or_else(|| self.eval_alone(q)))
+            .collect()
+    }
+
+    /// Whether a call may hold the lanes `a` and `b`, at different times:
+    /// not where an observed that depends on the time has no form per lane
+    /// (spec/partitioning.md §3.3).
+    fn takes_times(&self, a: &Request, b: &Request) -> bool {
+        let refused = self.one_time.load(std::sync::atomic::Ordering::Relaxed);
+        !refused
+            && *self.times.get_or_init(|| {
+                let sizes = self.sizes.sizes();
+                let Some(k) = sizes.iter().position(|&n| n > 1) else {
+                    return false;
+                };
+                let doc = self.docs[k].get_or_init(|| self.source.build(sizes[k]));
+                doc.as_ref().is_some_and(|d| d.takes_times(a, b))
+            })
+    }
+
     /// Serves `reqs` (one document, one forcing set, equal parameters) in
     /// the calls [`CallSizes::cover`] gives, the last one's spare lanes
     /// padded.
@@ -2570,6 +2689,12 @@ impl CellLanes {
 type GroupCallObserver = fn(usize, usize, usize);
 
 thread_local! {
+    /// Tests: the calling thread's failed calls of several lanes, their lanes,
+    /// and the lanes evaluated again alone.
+    #[doc(hidden)]
+    pub static FAILED_CALLS: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+
     /// Test hook for the request count, served lanes and actual program capacity.
     #[doc(hidden)]
     pub static GROUP_CALL_OBSERVER: std::cell::Cell<Option<GroupCallObserver>> =

@@ -7,7 +7,8 @@
 //! Jacobians formed and reused. In one
 //! case the leaf reads the length of its own step, so the lanes of its calls
 //! differ in a parameter; in another each group's solve has several blocks,
-//! which converge each on its own.
+//! which converge each on its own. The groups of several columns of a lifted
+//! run, whose rates are unlike, are lanes of one batch in the same way.
 
 use earthsci_integrator::algebraic::NEWTON_LANES;
 use earthsci_integrator::lanes::{
@@ -101,8 +102,9 @@ fn over_bins(e: &mut Value, parts: bool) {
     }
 }
 
-#[test]
-fn every_number_of_places_gives_each_group_alone() {
+/// The toy with [`CELLS`] cells, the same with a rate that depends on the
+/// length of the leaf's step, and with [`BINS`] blocks in each solve.
+fn models() -> [Value; 3] {
     let toy =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/toys/kept_chord.esm");
     let mut model: Value = serde_json::from_slice(&std::fs::read(toy).unwrap()).unwrap();
@@ -152,6 +154,12 @@ fn every_number_of_places_gives_each_group_alone() {
     }
     let w = json!([[1.0, 2.0], [0.7, 1.0], [30.0, 3.0]]);
     m["variables"]["w"] = json!({"type": "parameter", "shape": ["bin", "part"], "default": w});
+    [model, stepped, binned]
+}
+
+#[test]
+fn every_number_of_places_gives_each_group_alone() {
+    let [model, stepped, binned] = models();
     let cases = [
         ("own", json!(true), json!(false), false, false, false),
         ("start", json!(true), json!(true), false, false, false),
@@ -293,6 +301,114 @@ fn every_number_of_places_gives_each_group_alone() {
             TEST_REFUSE_CELL.store(0, Ordering::Relaxed);
             let e = failed.expect_err("a refused call").to_string();
             assert!(e.contains("succeeded alone"), "{name}: {e}");
+        }
+    }
+}
+
+/// The bits of a lifted run's outputs, its counts of accepted and rejected
+/// steps and of right-hand sides, and of Jacobians formed and reused.
+type Lifted = (Vec<Vec<u64>>, [u64; 3], (u64, u64));
+
+#[test]
+fn groups_of_several_columns_share_calls() {
+    use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
+    const X: usize = 4;
+    let [model, stepped, binned] = models();
+    let rates: Vec<Vec<f64>> = (0..X)
+        .map(|x| {
+            (0..CELLS)
+                .map(|i| (0.05 + 0.06 * i as f64) * 1.4f64.powi(x as i32))
+                .collect()
+        })
+        .collect();
+    for (name, model, lead, bound, blocks) in [
+        ("columns_trial", &model, false, false, false),
+        ("columns_lead", &model, true, false, false),
+        ("columns_step", &stepped, false, true, false),
+        ("columns_blocks", &binned, false, false, true),
+    ] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("trial_lanes")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut column = model.clone();
+        column.as_object_mut().unwrap().remove("solver");
+        let mut sets = column["index_sets"].clone();
+        sets["x"] = json!({"kind": "interval", "size": X});
+        let host = json!({
+            "esm": "2.6.0", "metadata": {"name": "Host"}, "index_sets": sets,
+            "models": {
+                "Box": {"ref": "./column.esm", "model": "Box", "lift_over": ["x"]},
+                "Surface": {"variables": {"k": {"type": "parameter", "shape": ["x", "cell"],
+                    "default": rates}}, "equations": []}
+            },
+            "coupling": [{"type": "variable_map", "transform": "param_to_var",
+                "from": "Surface.k", "to": "Box.k"}]
+        });
+        let mut rc = config(json!("subcycle"), json!("trial"), lead, bound, blocks);
+        rc["esm_integrator"] = json!("0.2.0");
+        rc["model"] = json!("host.esm");
+        rc["lifts"] = json!("recorded");
+        for (file, v) in [
+            ("column.esm", &column),
+            ("host.esm", &host),
+            ("run.json", &rc),
+        ] {
+            std::fs::write(dir.join(file), serde_json::to_vec(v).unwrap()).unwrap();
+        }
+        let files = plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
+            .and_then(|p| p.files())
+            .unwrap_or_else(|e| panic!("{name}: plan: {e}"));
+        let arrays = ["Box.k".to_string()];
+        let loaded =
+            load_lifted_plan_files_with_array_inputs::<f64>(&files, &Default::default(), &arrays)
+                .unwrap_or_else(|e| panic!("{name}: load: {e}"));
+        let mut spec = LiftedSpec::new(loaded, None).unwrap();
+        spec.spec.set_min_lockstep_lanes(2);
+        let run = |spec: &LiftedSpec<f64>, rounds: NodeRounds, places: usize| -> Lifted {
+            spec.spec.set_node_rounds(rounds);
+            spec.spec.set_lanes(places);
+            let from = jacobian_reuse_stats();
+            let r = spec
+                .forward()
+                .unwrap_or_else(|e| panic!("{name}, {places} places: {e}"));
+            let to = jacobian_reuse_stats();
+            let bits = (r.outputs.iter())
+                .map(|(_, u)| u.iter().map(|x| x.to_bits()).collect())
+                .collect();
+            let jacobians = (to.0 - from.0, to.1 - from.1);
+            (bits, [r.accepted, r.rejected, r.rhs_calls], jacobians)
+        };
+        let alone = run(&spec, NodeRounds::Off, 1);
+        let last = &alone.0.last().unwrap();
+        let per = last.len() / X;
+        for x in 1..X {
+            assert_ne!(last[..per], last[x * per..][..per], "{name}: alike columns");
+        }
+        for chunk in [1, 3, X] {
+            spec.set_chunk(chunk);
+            for (rounds, places) in [
+                (NodeRounds::Direct, 3),
+                (NodeRounds::Direct, CELLS),
+                (NodeRounds::DirectMasked, CELLS),
+            ] {
+                GROUP_CALL_OBSERVER.set(Some(record));
+                let lanes = run(&spec, rounds, places);
+                GROUP_CALL_OBSERVER.set(None);
+                let widths = WIDTHS.take();
+                let what = format!("{name}, {rounds:?}, {chunk} columns, {places} places");
+                assert_eq!(lanes, alone, "{what}");
+                // A column has a lane per group, and in a solve one per block.
+                let blocks = if blocks { BINS } else { 1 };
+                let widest = widths.last().copied().unwrap_or(0);
+                assert_eq!(widest, chunk * places * blocks, "{what}: {widths:?}");
+                if rounds == NodeRounds::DirectMasked {
+                    let batches = [chunk, X % chunk].into_iter().filter(|&n| n > 0);
+                    let batches = batches.flat_map(|n| [n * CELLS, n * CELLS * blocks]);
+                    assert_eq!(widths, batches.collect(), "{what}: widths of the calls");
+                }
+            }
         }
     }
 }
