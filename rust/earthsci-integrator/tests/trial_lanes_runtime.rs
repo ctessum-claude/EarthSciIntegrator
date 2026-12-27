@@ -27,6 +27,9 @@ const CELLS: usize = 7;
 /// The blocks of a solve in the case of several.
 const BINS: usize = 3;
 
+/// The counts the tests compare are the process's: one test at a time.
+static COUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 thread_local! {
     /// The widths of the calling thread's shared calls.
     static WIDTHS: std::cell::RefCell<std::collections::BTreeSet<usize>> =
@@ -159,6 +162,7 @@ fn models() -> [Value; 3] {
 
 #[test]
 fn every_number_of_places_gives_each_group_alone() {
+    let _counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
     let [model, stepped, binned] = models();
     let cases = [
         ("own", json!(true), json!(false), false, false, false),
@@ -311,6 +315,7 @@ type Lifted = (Vec<Vec<u64>>, [u64; 3], (u64, u64));
 
 #[test]
 fn groups_of_several_columns_share_calls() {
+    let _counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
     use earthsci_integrator::lifted::{load_lifted_plan_files_with_array_inputs, LiftedSpec};
     const X: usize = 4;
     let [model, stepped, binned] = models();
@@ -408,6 +413,24 @@ fn groups_of_several_columns_share_calls() {
                     let batches = batches.flat_map(|n| [n * CELLS, n * CELLS * blocks]);
                     assert_eq!(widths, batches.collect(), "{what}: widths of the calls");
                 }
+            }
+        }
+        // One group of one column that cannot go on ends the run with the
+        // error it has alone, whichever lanes it shares calls with.
+        let mut k = rates[2].clone();
+        k[4] = 1e300;
+        spec.set(2, json!({"Box.k": k}).as_object().unwrap())
+            .unwrap();
+        let error = |spec: &LiftedSpec<f64>, rounds: NodeRounds| {
+            spec.spec.set_node_rounds(rounds);
+            spec.spec.set_lanes(CELLS);
+            spec.forward().map(|_| ()).expect_err(name).to_string()
+        };
+        let alone = error(&spec, NodeRounds::Off);
+        for chunk in [1, 3, X] {
+            spec.set_chunk(chunk);
+            for rounds in [NodeRounds::Direct, NodeRounds::DirectMasked] {
+                assert_eq!(error(&spec, rounds), alone, "{name}, {chunk} columns");
             }
         }
     }
