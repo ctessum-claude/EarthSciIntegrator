@@ -213,6 +213,58 @@ pub(super) fn served(doc: &Document, cells: &[i32]) -> Option<Served> {
     })
 }
 
+/// Where the results of `lanes` hold a list of elements at one cell.
+pub(super) struct Places {
+    lanes: Arc<CellLanes>,
+    at: Vec<usize>,
+}
+
+/// Gives `take` the values that serve the evaluation of `doc` at `cell` at the
+/// elements `slots` names in the whole-domain layout, their places kept in
+/// `kept`; `false`, and nothing taken, when no shared call has served it or
+/// its lane failed.
+pub(super) fn served_places<S: Iterator<Item = usize>>(
+    doc: &Document,
+    cell: &[i32],
+    kept: &Mutex<HashMap<Vec<i32>, Arc<Places>>>,
+    slots: impl Fn() -> S,
+    take: impl FnOnce(&mut dyn Iterator<Item = f64>),
+) -> bool {
+    let found = WIDE.with(|w| {
+        let w = w.borrow();
+        let (results, lane, taken) = w.as_ref()?;
+        let prog = Arc::as_ptr(&doc.prog);
+        let k = results.iter().position(|r| std::ptr::eq(r.prog, prog))?;
+        let r = &results[k];
+        if *taken >> k & 1 == 1 || r.failed[*lane].is_some() || r.cell(*lane) != cell {
+            return None;
+        }
+        let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+        let same = |p: &&Arc<Places>| Arc::ptr_eq(&p.lanes, &r.lanes);
+        let places = match kept.get(cell).filter(same) {
+            Some(places) => Arc::clone(places),
+            None => {
+                let written = r.lanes.written(cell);
+                let at: Option<_> = slots().map(|s| written.get(&s).copied()).collect();
+                let lanes = Arc::clone(&r.lanes);
+                let places = Arc::new(Places { lanes, at: at? });
+                kept.insert(cell.to_vec(), Arc::clone(&places));
+                places
+            }
+        };
+        Some((places, Rc::clone(results), k, *lane))
+    });
+    let Some((places, results, k, lane)) = found else {
+        return false;
+    };
+    // A debug build takes them again from the whole-domain layout.
+    if !cfg!(debug_assertions) {
+        served(doc, cell);
+    }
+    take(&mut (places.at.iter()).map(|&at| results[k].value(lane, at)));
+    true
+}
+
 impl WideResults {
     fn cell(&self, lane: usize) -> &[i32] {
         let d = self.cells.len() / self.failed.len().max(1);

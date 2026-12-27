@@ -62,6 +62,9 @@ struct Scratch {
     du: Vec<f64>,
     p: Vec<f64>,
     cells: Vec<i32>,
+    /// Per lane, the solve whose fixed inputs it holds ([`FixedInputs::id`];
+    /// 0: none).
+    held: Vec<u64>,
 }
 
 /// The inputs that the lanes of a call have of their own, and per lane which
@@ -144,6 +147,7 @@ impl LaneDoc {
             du: vec![0.0; self.u_len],
             p: vec![0.0; self.p_of.len()],
             cells: vec![1; d.max(1) * self.lanes.capacity()],
+            held: vec![0; self.lanes.capacity()],
         })
     }
 
@@ -184,6 +188,7 @@ impl LaneDoc {
                 }
             }
         };
+        s.held.fill(0);
         put(&mut s.u, &self.u_fill);
         put(&mut s.aux, &self.aux_fill);
         for l in 0..nb {
@@ -600,6 +605,16 @@ pub(crate) struct Request {
     /// What the lane has of its own in the programs with that id
     /// ([`ColumnPrograms::gather`]), found once for its inputs.
     own: std::cell::RefCell<Option<(u64, OwnLane)>>,
+    fixed: Option<FixedInputs>,
+}
+
+/// What a request's column holds of a solve's own: all but the places `moves`
+/// stays as it is while the solve lasts, so that a lane that holds it is given
+/// only those.
+struct FixedInputs {
+    /// Unlike that of any others of the process.
+    id: u64,
+    moves: Arc<[usize]>,
 }
 
 /// What the evaluations of a document in one column at one time of the
@@ -696,7 +711,20 @@ impl Request {
 
     /// Sets the element `at` of the lane's column.
     pub(crate) fn set(&mut self, at: usize, value: f64) {
+        debug_assert!((self.fixed.iter()).all(|f| f.moves.contains(&at)));
         self.u[at] = value;
+    }
+
+    /// Says that from now on only the places `moves` of the column are set.
+    pub(crate) fn fix(&mut self, moves: &Arc<[usize]>) {
+        self.fixed = Some(FixedInputs {
+            id: unique_id(),
+            moves: Arc::clone(moves),
+        });
+    }
+
+    fn fixed_id(&self) -> u64 {
+        self.fixed.as_ref().map_or(0, |f| f.id)
     }
 }
 
@@ -804,6 +832,7 @@ impl LaneOps {
             t,
             inputs: Inputs::new(pv, &fs),
             own: Default::default(),
+            fixed: None,
         })
     }
 
@@ -1013,28 +1042,37 @@ impl LaneDoc {
         let cap = self.lanes.capacity();
         let nb = chunk.len();
         let mut ts = Vec::with_capacity(nb);
-        for (l, r) in chunk.iter().enumerate() {
-            for (k, &(off, _)) in self.u_fill.iter().enumerate() {
-                s.u[off * cap + l] = r.u[k];
+        // Padding lanes hold a copy of the first lane's inputs (spec/
+        // partitioning.md §3.1 rule 2); the program repeats its cell and
+        // time there.
+        for l in 0..if nb == 0 { 0 } else { cap } {
+            let r = chunk[if l < nb { l } else { 0 }];
+            match &r.fixed {
+                Some(f) if s.held[l] == f.id => {
+                    #[cfg(test)]
+                    FIXED_COPIES.set((FIXED_COPIES.get().0, FIXED_COPIES.get().1 + 1));
+                    for &k in f.moves.iter() {
+                        s.u[self.u_fill[k].0 * cap + l] = r.u[k];
+                    }
+                }
+                _ => {
+                    for (k, &(off, _)) in self.u_fill.iter().enumerate() {
+                        s.u[off * cap + l] = r.u[k];
+                    }
+                    s.held[l] = r.fixed_id();
+                    #[cfg(test)]
+                    if s.held[l] != 0 {
+                        FIXED_COPIES.set((FIXED_COPIES.get().0 + 1, FIXED_COPIES.get().1));
+                    }
+                }
             }
             for (k, &(off, _)) in self.aux_fill.iter().enumerate() {
                 s.aux[off * cap + l] = r.aux[k];
             }
+        }
+        for (l, r) in chunk.iter().enumerate() {
             s.cells[l * d..(l + 1) * d].copy_from_slice(r.target.coords());
             ts.push(r.t);
-        }
-        // Padding lanes hold a copy of the first lane's inputs (spec/
-        // partitioning.md §3.1 rule 2); the program repeats its cell and
-        // time there.
-        if let Some(first) = chunk.first() {
-            for l in nb..cap {
-                for (k, &(off, _)) in self.u_fill.iter().enumerate() {
-                    s.u[off * cap + l] = first.u[k];
-                }
-                for (k, &(off, _)) in self.aux_fill.iter().enumerate() {
-                    s.aux[off * cap + l] = first.aux[k];
-                }
-            }
         }
         s.p.clear();
         s.p.extend_from_slice(&chunk[0].inputs.p);
@@ -1552,8 +1590,8 @@ pub(crate) struct CellLanes {
     source: LaneSource,
     /// The places of the scalar parameters the document may read.
     parameter_reads: Option<Vec<usize>>,
-    /// Per input element, in fill order: its slot at the cell origin and
-    /// its block (an index into `axes`).
+    /// Per input element that a lane is given, in fill order: its slot at the
+    /// cell origin and its block (an index into `axes`).
     gather: Vec<(usize, usize)>,
     /// Per element of a written block: its lane element, its slot at the
     /// cell origin and its block.
@@ -1756,6 +1794,31 @@ impl ColumnPrograms {
     }
 }
 
+/// Per lane of a call of requests with the fixed inputs `ids` (0: none), which
+/// of them it takes: the one whose fixed inputs it holds (`held`), where there
+/// is one, and the others in their order. A lane's result does not depend on
+/// its place (spec/partitioning.md §3.1 rule 4).
+fn keep_places(held: &[u64], ids: &[u64]) -> Vec<usize> {
+    let n = ids.len();
+    if ids.iter().all(|&id| id == 0) {
+        return (0..n).collect();
+    }
+    let fixed = (ids.iter().enumerate().rev()).filter(|(_, &id)| id != 0);
+    let by_id: HashMap<u64, usize> = fixed.map(|(e, &id)| (id, e)).collect();
+    let mut placed = vec![false; n];
+    let mut lanes = vec![usize::MAX; n];
+    for (lane, id) in lanes.iter_mut().zip(held) {
+        if let Some(&e) = by_id.get(id).filter(|&&e| !placed[e]) {
+            (*lane, placed[e]) = (e, true);
+        }
+    }
+    let mut left = (0..n).filter(|&e| !placed[e]);
+    for lane in lanes.iter_mut().filter(|l| **l == usize::MAX) {
+        *lane = left.next().expect("one request is left");
+    }
+    lanes
+}
+
 /// Which lane of which call each request of an evaluation takes, when the
 /// lanes have inputs of their own: the one that holds the request's gathered
 /// inputs since an earlier call, where there is one, so that they are not
@@ -1949,6 +2012,13 @@ impl CellLanes {
         let whole = prog.layout();
         let writes: std::collections::HashSet<&str> =
             prog.writes().iter().map(String::as_str).collect();
+        // A lane is given only the states the program may read: its layout has
+        // room for those it writes too, which no rule looks at.
+        let read = prog.state_reads();
+        let reads = |b: &earthsci_ast::TileBlock| {
+            let of = |r: &(usize, usize)| (r.0..r.0 + r.1).contains(&b.base);
+            read.as_ref().is_none_or(|read| read.iter().any(of))
+        };
         let mut gather = Vec::new();
         let mut fill: Vec<(usize, Source)> = Vec::new();
         let mut scatter = Vec::new();
@@ -1987,9 +2057,12 @@ impl CellLanes {
             let k = axes.len();
             axes.push(cell_axes);
             let written = writes.contains(b.name.as_str());
+            let read = reads(wb);
             for (e, &slot) in column.iter().enumerate() {
-                gather.push((slot, k));
-                fill.push((b.offset + e, Source::Leaf(0)));
+                if read {
+                    gather.push((slot, k));
+                    fill.push((b.offset + e, Source::Leaf(0)));
+                }
                 if written {
                     scatter.push((b.offset + e, slot, k));
                 }
@@ -2183,6 +2256,7 @@ impl CellLanes {
             t,
             inputs: Arc::clone(inputs),
             own: Default::default(),
+            fixed: None,
         }
     }
 
@@ -2231,6 +2305,7 @@ impl CellLanes {
             t: 0.0,
             inputs: Arc::clone(inputs),
             own: Default::default(),
+            fixed: None,
         }
     }
 
@@ -2398,8 +2473,11 @@ impl CellLanes {
                         (placing.run(doc, &mut s, &lanes, d), lanes)
                     }
                     None => {
-                        let done = doc.call_chunk(&mut s, &reqs[at..at + n], None, n, d);
-                        (done, (at..at + n).map(Some).collect())
+                        let ids: Vec<u64> = reqs[at..at + n].iter().map(|r| r.fixed_id()).collect();
+                        let lanes = keep_places(&s.held, &ids);
+                        let chunk: Vec<&Request> = lanes.iter().map(|&e| reqs[at + e]).collect();
+                        let done = doc.call_chunk(&mut s, &chunk, None, n, d);
+                        (done, lanes.iter().map(|&e| Some(at + e)).collect())
                     }
                 };
                 at += n;
@@ -3296,8 +3374,29 @@ impl CellLanes {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How often a lane was given a solve's fixed inputs, and how often it
+    /// held them.
+    pub(crate) static FIXED_COPIES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_keeps_the_request_whose_fixed_inputs_it_holds() {
+        // None has any, or no lane holds one: their order.
+        assert_eq!(keep_places(&[0, 7, 0], &[0, 0, 0]), [0, 1, 2]);
+        assert_eq!(keep_places(&[0, 0, 0, 0], &[5, 6, 7]), [0, 1, 2]);
+        // The second of four has stopped: the last takes its lane.
+        assert_eq!(keep_places(&[5, 6, 7, 8], &[5, 7, 8]), [0, 2, 1]);
+        assert_eq!(keep_places(&[5, 6, 7, 8], &[6, 8]), [1, 0]);
+        // A masked lane repeats a request, and one has none.
+        assert_eq!(keep_places(&[6, 5, 5, 0], &[5, 6, 5, 0]), [1, 0, 2, 3]);
+        assert_eq!(keep_places(&[9, 5], &[0, 5, 6]), [0, 1, 2]);
+    }
 
     /// The calls of `sizes` that serve `n` lanes, by size.
     fn calls(sizes: &[usize], n: usize) -> Vec<usize> {

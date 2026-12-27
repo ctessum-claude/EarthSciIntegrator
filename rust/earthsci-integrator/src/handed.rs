@@ -154,6 +154,23 @@ pub(crate) enum Buffers {
     Cells(Vec<Vec<(usize, f64)>>),
 }
 
+impl Buffers {
+    /// Whether both hold the same elements with the same bits.
+    pub(crate) fn same_bits(&self, other: &Buffers) -> bool {
+        match (self, other) {
+            (Buffers::Cells(a), Buffers::Cells(b)) => {
+                let same = |(x, y): (&(usize, f64), &(usize, f64))| {
+                    x.0 == y.0 && x.1.to_bits() == y.1.to_bits()
+                };
+                a.len() == b.len()
+                    && (a.iter().zip(b))
+                        .all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(same))
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Default for Buffers {
     fn default() -> Self {
         Self::Whole(Vec::new())
