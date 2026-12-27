@@ -2462,16 +2462,22 @@ fn build_leaf_at<T: Scalar>(
             // Measuring only: static_block_lu on a leaf whose cell blocks hold
             // several elements of a variable, found from its entries.
             let mut mixed = None;
-            if l.linsolve.as_ref().is_some_and(|v| v == "static_block_lu")
-                && structure == Structure::Dense
+            if l.linsolve.as_ref().is_some_and(|v| v == "static_block_lu" || v.get("static_block_lu").is_some())
+                && !matches!(structure, Structure::BlockDiagonal { .. })
             {
                 if let [op] = ops.as_slice() {
                     let planned = (op.as_any())
                         .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
                         .expect("a planned operator");
-                    if let Some(s @ Structure::BlockDiagonal { ncells, n }) =
-                        interleaved_blocks(&dofs, &planned.points)
-                    {
+                    let blocks = interleaved_blocks(&dofs, &planned.points).or(restrict.map(|_| {
+                        // A group's leaf of one cell: one block.
+                        Structure::BlockDiagonal {
+                            ncells: 1,
+                            n: dofs.len(),
+                        }
+                    }));
+                    eprintln!("leaf {id}: {structure:?}, then {blocks:?}");
+                    if let Some(s @ Structure::BlockDiagonal { ncells, n }) = blocks {
                         structure = s;
                         let edges: BTreeSet<_> = (planned.points.iter())
                             .filter_map(|&(_, row, col)| {
@@ -2482,7 +2488,11 @@ fn build_leaf_at<T: Scalar>(
                             })
                             .collect();
                         eprintln!("leaf {id}: {ncells} blocks of {n}, {} entries", edges.len());
-                        mixed = Some(fixed_pattern(n, edges));
+                        mixed = Some(
+                            (static_patterns.entry((n, Vec::new(), edges.clone())))
+                                .or_insert_with(|| fixed_pattern(n, edges))
+                                .clone(),
+                        );
                     }
                 }
             }
