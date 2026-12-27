@@ -158,6 +158,7 @@ fn load<T: Scalar>(
         .cloned()
         .collect();
     let cell: LoadedPlan<T> = files.cell(data, &arrays)?;
+    cell.timeline.check_array_inputs(names)?;
     if !cell.timeline.refresh_times().is_empty() || plan.get("forcing").is_some() {
         return Err(Error::Unimplemented(
             "a lifted component fed by data (spec/plan.md §7.8)".into(),
