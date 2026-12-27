@@ -17,8 +17,9 @@ mutable struct LaneCalls
     on::Bool
     sizes::Vector{Int}
     masked::Bool
+    turns::Bool     # measurement: a lane only waits before an evaluation, then makes it itself
 end
-const LANE_CALLS = LaneCalls(true, [4, 8], false)
+const LANE_CALLS = LaneCalls(true, [4, 8], false, false)
 
 """The process's counts of calls served to lanes, of the evaluations in them, and of the times the driver resumed a lane."""
 const LANE_STATS = [Threads.Atomic{Int}(0) for _ in 1:3]
@@ -51,7 +52,7 @@ mutable struct GroupLane
     # of a document is known before the node runs.
     solve::Union{Nothing, Vector{Any}}
     # The evaluation it waits for, and how it goes on.
-    call::Union{Nothing, SharedCall}
+    call::Any
     program::Union{Nothing, GroupCellProgram}
     time::Float64
     set::Any
@@ -147,6 +148,11 @@ function shared_call(d::PlanDocument, gc)
     if l.solve !== nothing
         any(x -> x === d.pool, l.solve) && return nothing
         push!(l.solve, d.pool)
+    end
+    if LANE_CALLS.turns
+        l.call = d.pool
+        _wait!(l) === :stop && throw(LaneStopped())
+        return nothing
     end
     b = l.batch::LaneBatch
     return get!(() -> _shared_call(b, d, gc), b.calls, d.pool)
@@ -368,11 +374,17 @@ function run_lanes(f, n::Int, bound::Set{Int}, programs::CellPrograms)
             now = filter(l -> (l.cycle, l.position) == at, waiting)
             rest = now
             while !isempty(rest)
-                c = rest[1].call::SharedCall
+                c = rest[1].call
+                if LANE_CALLS.turns
+                    foreach(l -> _resume!(b, l, :served), filter(l -> l.call === c, rest))
+                    # A lane that goes on may wait for the same document again.
+                    rest = Any[]
+                    continue
+                end
                 serve_lanes!(b, c, filter(l -> l.call === c, rest))
                 rest = filter(l -> l.call !== c, rest)
             end
-            foreach(l -> _resume!(b, l, l.outcome), now)
+            LANE_CALLS.turns || foreach(l -> _resume!(b, l, l.outcome), now)
         end
     finally
         for (l, t) in zip(b.lanes, tasks)
