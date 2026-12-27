@@ -2459,6 +2459,33 @@ fn build_leaf_at<T: Scalar>(
                     }
                 }
             }
+            // Measuring only: static_block_lu on a leaf whose cell blocks hold
+            // several elements of a variable, found from its entries.
+            let mut mixed = None;
+            if l.linsolve.as_ref().is_some_and(|v| v == "static_block_lu")
+                && structure == Structure::Dense
+            {
+                if let [op] = ops.as_slice() {
+                    let planned = (op.as_any())
+                        .and_then(|op| op.downcast_ref::<crate::planned::PlannedOperator>())
+                        .expect("a planned operator");
+                    if let Some(s @ Structure::BlockDiagonal { ncells, n }) =
+                        interleaved_blocks(&dofs, &planned.points)
+                    {
+                        structure = s;
+                        let edges: BTreeSet<_> = (planned.points.iter())
+                            .filter_map(|&(_, row, col)| {
+                                Some((
+                                    dofs.binary_search(&row).ok()? / ncells,
+                                    dofs.binary_search(&col).ok()? / ncells,
+                                ))
+                            })
+                            .collect();
+                        eprintln!("leaf {id}: {ncells} blocks of {n}, {} entries", edges.len());
+                        mixed = Some(fixed_pattern(n, edges));
+                    }
+                }
+            }
             // A block solver can also factor mixed-shape cell blocks (D179).
             let asks_block = l.linsolve.as_ref().is_some_and(|v| v != "auto")
                 && matches!(
@@ -2532,14 +2559,10 @@ fn build_leaf_at<T: Scalar>(
                     .filter(|&(k, _)| in_w(k))
                     .map(|(_, o)| o)
                     .collect();
-                static_pattern = Some(static_block_pattern(
-                    &w_ops,
-                    &dofs,
-                    ncells,
-                    n,
-                    id,
-                    static_patterns,
-                )?);
+                static_pattern = Some(match mixed {
+                    Some(p) => p,
+                    None => static_block_pattern(&w_ops, &dofs, ncells, n, id, static_patterns)?,
+                });
             }
             if tab.family == Family::Rosenbrock {
                 LeafMethod::Ros(Rosenbrock::from_tableau(tab).map_err(Error::Config)?, ls)
@@ -3774,6 +3797,29 @@ fn cell_block_structure<T: Scalar>(
         }
     }
     Ok(Arc::new(layout))
+}
+
+/// Measuring only: the pattern of `edges`, by the least row times column count.
+fn fixed_pattern(n: usize, edges: BTreeSet<(usize, usize)>) -> Arc<StaticBlockPattern> {
+    let mut p = vec![false; n * n];
+    edges.iter().for_each(|&(r, c)| p[r * n + c] = true);
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut order = Vec::new();
+    while !left.is_empty() {
+        let (q, l) = (&p, &left);
+        let row = move |k: usize| l.iter().copied().filter(move |&j| j != k && q[k * n + j]);
+        let col = move |k: usize| l.iter().copied().filter(move |&i| i != k && q[i * n + k]);
+        let k = (left.iter().copied())
+            .min_by_key(|&k| (row(k).count() * col(k).count(), k))
+            .expect("one left");
+        let (rs, cs): (Vec<_>, Vec<_>) = (col(k).collect(), row(k).collect());
+        for &i in &rs {
+            cs.iter().for_each(|&j| p[i * n + j] = true);
+        }
+        left.retain(|&x| x != k);
+        order.push(k);
+    }
+    Arc::new(StaticBlockPattern::new(n, &order, edges).expect("a full order"))
 }
 
 /// Uniform independent blocks of the Jacobian restricted to this leaf's DOFs.

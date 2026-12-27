@@ -472,9 +472,11 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
                 break;
             }
             let mut trying = attempting.clone();
+            let mut factors = earthsci_integrator_solvers::ros_lanes::StaticLanes::default();
             while !trying.is_empty() {
                 let host = &mut HostLanes {
                     lanes: &mut runs,
+                    factors: &mut factors,
                     scope: &scope,
                     direct: true,
                     batch: (!self.compact).then_some(self.lanes.len()),
