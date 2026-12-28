@@ -270,22 +270,26 @@ end
             @test run.u0[fresh.dofs["M.y"]] == [8.0]
         end
     end
-    @testset "partial initial equations preserve the uncovered default" begin
+    @testset "partial initial equations preserve the uncovered default, range $range" for (range, whole) in (
+            ([1, 2], false), (Dict("from" => "part"), false), (Dict("from" => "cell"), true),
+        )
         mktempdir() do dir
             a = [1.0, 2.0, 3.0]
             doc = model(2.0, a)
             doc["index_sets"]["cell"]["size"] = 3
+            doc["index_sets"]["part"] = Dict("kind" => "interval", "size" => 2)
             m = doc["models"]["M"]
             m["variables"]["x"] = Dict("type" => "unknown", "shape" => ["cell"], "default" => -1.0)
             m["equations"][2]["rhs"] = Dict(
-                "op" => "faq", "args" => Any[], "output_idx" => ["i"], "ranges" => Dict("i" => [1, 2]),
+                "op" => "faq", "args" => Any[], "output_idx" => ["i"], "ranges" => Dict("i" => range),
                 "expr" => Dict("op" => "index", "args" => ["M.a", "i"])
             )
             s = ESI.PlanServer(planned(dir, 2.0, a; doc))
             values = Dict("M.a" => [4, 5, 6])
             u = ESI.serve_run!(s, values).u0
+            @test (s.ic_program isa ESI.InitialProgram) == whole
             @test u == ESI.rebuild_initial(s, values, Dict())
-            @test u[s.dofs["M.x"]] == [4, 5, -1]
+            @test u[s.dofs["M.x"]] == [4, 5, whole ? 6 : -1]
         end
     end
     @testset "states without initial values are seeded before rebuilding" begin

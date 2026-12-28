@@ -201,9 +201,12 @@ function initial_program(s::PlanServer)
         if rhs isa EarthSciAST.OpExpr && rhs.op == "faq"
             rhs.filter === nothing || return nothing
             ranges = EarthSciAST._ranges_dict(rhs)
-            for (idx, extent) in zip(EarthSciAST._output_idx_strings(rhs), s.pp.layout.extents[n])
+            sets = something(flat.state_variables[n].shape, String[])
+            for (d, (idx, extent)) in enumerate(zip(EarthSciAST._output_idx_strings(rhs), s.pp.layout.extents[n]))
                 r = get(ranges, idx, nothing)
                 r isa AbstractVector && !(r == [1, extent] || r == [1, 1, extent]) && return nothing
+                # A derivative over another set than the state's is refused.
+                r isa EarthSciAST.IndexSetRef && r.from != get(sets, d, nothing) && return nothing
             end
         end
         lhs = EarthSciAST.expression_from_json(Dict{String, Any}("op" => "D", "args" => Any[n], "wrt" => "t"))
