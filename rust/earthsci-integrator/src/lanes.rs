@@ -770,24 +770,6 @@ impl Inputs {
                 && (self.p.iter().zip(&other.p)).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
-    /// Whether these are, in the sense of [`Self::same`], the [`Inputs::new`]
-    /// of the same arguments.
-    pub(crate) fn are(
-        &self,
-        n: usize,
-        p: impl Fn(usize) -> f64,
-        reads: Option<&Arc<[usize]>>,
-        fs: &earthsci_ast::ForcingSet,
-    ) -> bool {
-        let same = |(k, x): (usize, &f64)| p(k).to_bits() == x.to_bits();
-        self.fs.epoch() == fs.epoch()
-            && self.p.len() == reads.map_or(n, |r| r.len())
-            && match reads {
-                Some(reads) => reads.iter().copied().zip(&self.p).all(same),
-                None => self.p.iter().enumerate().all(same),
-            }
-    }
-
     /// Writes the values into a program's parameters `to`, whose other places
     /// the document does not read and which stay as they are.
     fn write(&self, to: &mut [f64]) {
