@@ -1,0 +1,247 @@
+--- base/rust/earthsci-integrator/examples/run_plan.rs
++++ patched/rust/earthsci-integrator/examples/run_plan.rs
+@@ -97,6 +97,116 @@
+ use std::path::PathBuf;
+ use std::time::Instant;
+ 
++/// Measuring copy only: L12_BLOCKS = load, run or all: the allocations of that part, up to 8 MB, come
++/// from size classes cut one after another out of one reserved region aligned to 2 MB.
++struct Blocks;
++static LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// 0 not read yet, else 1 + (1: load | 2: run).
++static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++/// 1 while loading, 2 from the first request on.
++static PART: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
++static mut FREE: [*mut u8; 160] = [std::ptr::null_mut(); 160];
++static mut BASE: usize = 0;
++static mut AT: usize = 0;
++/// Bytes asked and bytes with the rounding to a class, of the live pieces; the most of the second.
++static mut ASKED: usize = 0;
++static mut ROUNDED: usize = 0;
++static mut MOST: usize = 0;
++/// Which sizes are taken: 0 all, 1 up to 1 kB, 2 above.
++static mut SIZES: u8 = 0;
++#[repr(C)]
++struct Mallinfo2([usize; 10]);
++unsafe fn tell(when: &str) {
++    extern "C" {
++        fn mallinfo2() -> Mallinfo2;
++    }
++    let m = mallinfo2().0;
++    let mb = |n: usize| n as f64 / 1e6;
++    let rss = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
++    let rss = rss.lines().filter(|l| l.starts_with("Rss") || l.starts_with("AnonHuge")).map(|l| l.split_whitespace().nth(1).unwrap_or("").to_string()).collect::<Vec<_>>().join(" kB, huge ");
++    eprintln!("L12 {when}: region used {:.1} MB, live asked {:.1}, live rounded {:.1}, most live rounded {:.1}, free {:.1}; C library heap {:.1}, in use {:.1}, free {:.1}, mapped {:.1}; resident {rss} kB",
++        mb(AT - BASE), mb(ASKED), mb(ROUNDED), mb(MOST), mb(AT - BASE - ROUNDED), mb(m[0]), mb(m[7]), mb(m[8]), mb(m[4]));
++}
++const REGION: usize = 64 << 30;
++fn class(n: usize) -> (usize, usize) {
++    if n <= 1024 {
++        let k = n.max(16).div_ceil(16);
++        return (k - 1, k * 16);
++    }
++    let lg = (n - 1).ilog2() as usize;
++    let q = 1usize << (lg - 2);
++    let m = n.div_ceil(q);
++    (64 + (lg - 10) * 4 + (m - 5), m * q)
++}
++extern "C" {
++    fn getenv(n: *const u8) -> *const u8;
++    fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
++}
++unsafe impl std::alloc::GlobalAlloc for Blocks {
++    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
++        use std::sync::atomic::Ordering::*;
++        if ON.load(Relaxed) == 0 {
++            let e = getenv(c"L12_BLOCKS".as_ptr().cast());
++            SIZES = if e.is_null() { 0 } else { match *e.add(1) { b's' => 1, b'b' => 2, _ => 0 } };
++            let v = if e.is_null() { 0 } else { match *e { b'l' => 1, b'r' => 2, _ => 3 } };
++            if v != 0 {
++                // private, anonymous, no reserve
++                let p = mmap(std::ptr::null_mut(), REGION, 3, 0x2 | 0x20 | 0x4000, -1, 0) as usize;
++                assert!(p != usize::MAX);
++                BASE = p.next_multiple_of(2 << 20);
++                AT = BASE;
++            }
++            ON.store(1 + v, Relaxed);
++        }
++        if (ON.load(Relaxed) - 1) & PART.load(Relaxed) == 0 || l.size() > 8 << 20 || l.align() > 16 {
++            return std::alloc::System.alloc(l);
++        }
++        let (c, n) = class(l.size());
++        if (SIZES == 1 && n > 1024) || (SIZES == 2 && n <= 1024) {
++            return std::alloc::System.alloc(l);
++        }
++        while LOCK.swap(true, Acquire) {}
++        ASKED += l.size();
++        ROUNDED += n;
++        MOST = MOST.max(ROUNDED);
++        let mut p = FREE[c];
++        if !p.is_null() {
++            FREE[c] = *(p as *mut *mut u8);
++        } else {
++            p = AT as *mut u8;
++            AT += n;
++        }
++        LOCK.store(false, Release);
++        p
++    }
++    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
++        use std::sync::atomic::Ordering::*;
++        if BASE == 0 || (p as usize) < BASE || p as usize >= BASE + REGION {
++            return std::alloc::System.dealloc(p, l);
++        }
++        let (c, n) = class(l.size());
++        while LOCK.swap(true, Acquire) {}
++        ASKED -= l.size();
++        ROUNDED -= n;
++        *(p as *mut *mut u8) = FREE[c];
++        FREE[c] = p;
++        LOCK.store(false, Release);
++    }
++    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
++        use std::sync::atomic::Ordering::*;
++        let off = ON.load(Relaxed) <= 1 || (ON.load(Relaxed) - 1) & PART.load(Relaxed) == 0;
++        if off && (BASE == 0 || (p as usize) < BASE || p as usize >= BASE + REGION) {
++            return std::alloc::System.realloc(p, l, n);
++        }
++        let q = self.alloc(std::alloc::Layout::from_size_align_unchecked(n, l.align()));
++        std::ptr::copy_nonoverlapping(p, q, l.size().min(n));
++        self.dealloc(p, l);
++        q
++    }
++}
++#[global_allocator]
++static BLOCKS: Blocks = Blocks;
++
+ fn main() {
+     let usage = "usage: run_plan [--model <path>] [--cache-dir <dir>] [--url <source>=<template>]... [--json <file>] [--history] [--threads <n>] [--compiler native|xla] [--passes <name>=on|off,...] [--pass-summary] [--lanes <n>] [--pooled-lanes] [--lockstep-nodes] [--node-rounds off|rerun|direct|masked] [--min-lockstep-lanes <n>] [--call-sizes <n>,...] [--chunk <n>] [--cells-json <file>] [--serve [--array-parameters <name>,...]] <plan dir> <variable>...";
+     let mut json_out: Option<PathBuf> = None;
+@@ -463,6 +573,17 @@
+ /// `--serve` of a lifted plan: one run of every cell per request line.
+ fn serve_lifted(spec: &mut LiftedSpec<f64>) {
+     for line in std::io::stdin().lock().lines() {
++        unsafe {
++            extern "C" {
++                fn dlsym(h: *mut u8, n: *const u8) -> *mut u8;
++            }
++            let f = dlsym(std::ptr::null_mut(), c"l12_start".as_ptr().cast());
++            if !f.is_null() {
++                std::mem::transmute::<*mut u8, extern "C" fn()>(f)();
++            }
++        }
++        unsafe { tell("before a request") };
++        PART.store(2, std::sync::atomic::Ordering::Relaxed);
+         let line = line.unwrap_or_else(|e| panic!("stdin: {e}"));
+         if line.trim().is_empty() {
+             continue;
+--- base/rust/earthsci-integrator/src/lifted.rs
++++ patched/rust/earthsci-integrator/src/lifted.rs
+@@ -1921,6 +1921,7 @@
+                 };
+                 for (i, chunk) in now.chunks_mut(self.chunk).enumerate() {
+                     let first = i * self.chunk;
++                    crate::profile::l12(b"t", 3);
+                     // Each cell's own guesses, as in a run of it alone.
+                     let initial = (&places[..], &initial[first..first + chunk.len()]);
+                     let mut fresh;
+@@ -1931,6 +1932,7 @@
+                         fresh = vec![HashMap::new(); chunk.len()];
+                         &mut fresh[..]
+                     };
++                    crate::profile::l12(b"p", 1);
+                     let steps = spec
+                         .macro_step_columns(
+                             k,
+@@ -1940,7 +1942,9 @@
+                             children.clone(),
+                             seen,
+                         )
+-                        .map_err(|(c, e)| self.at_cell(first + c, e))?;
++                        .map_err(|(c, e)| self.at_cell(first + c, e));
++                    crate::profile::l12(b"p", 0);
++                    let steps = steps?;
+                     for (c, (cell, step)) in (first..).zip(chunk.iter_mut().zip(steps)) {
+                         self.count(&step, &mut out);
+                         if let Some(p) = step.p {
+Only in patched/rust/earthsci-integrator/src: lifted.rs.orig
+--- base/rust/earthsci-integrator/src/profile.rs
++++ patched/rust/earthsci-integrator/src/profile.rs
+@@ -460,6 +460,26 @@
+     )
+ }
+ 
++/// Measuring copy only: tells a preloaded tracer where scopes end.
++pub(crate) fn l12(name: &'static [u8], k: i32) {
++    use std::sync::OnceLock;
++    extern "C" {
++        fn dlsym(h: *mut u8, n: *const u8) -> *mut u8;
++    }
++    static T: OnceLock<[usize; 2]> = OnceLock::new();
++    let t = T.get_or_init(|| unsafe {
++        [
++            dlsym(std::ptr::null_mut(), b"l12_tick\0".as_ptr()) as usize,
++            dlsym(std::ptr::null_mut(), b"l12_phase\0".as_ptr()) as usize,
++        ]
++    });
++    let f = t[(name[0] == b'p') as usize];
++    if f != 0 {
++        let f: extern "C" fn(i32) = unsafe { std::mem::transmute(f) };
++        f(k)
++    }
++}
++
+ #[inline]
+ fn timed_document<R>(
+     name: &str,
+@@ -468,8 +488,11 @@
+     served: impl FnOnce(&R) -> usize,
+     discard_on_replay: bool,
+ ) -> R {
++    l12(b"t", 0);
+     if !active() {
+-        return f();
++        let r = f();
++        l12(b"t", 0);
++        return r;
+     }
+     let start = now();
+     let r = f();
+--- base/rust/earthsci-integrator/src/schedule.rs
++++ patched/rust/earthsci-integrator/src/schedule.rs
+@@ -4799,6 +4799,7 @@
+         t1: f64,
+     ) -> Result<(), Error> {
+         let entry = self.enter_child(children, increments, i, history, u, t0)?;
++        crate::profile::l12(b"t", 2);
+         let r = self.exec_node(&children[i], u, t0, t1, false, entry.params.as_deref());
+         self.leave_child(children, increments, i, history, u, entry, r)
+     }
+@@ -8975,6 +8976,7 @@
+         if let Some(e) = broken {
+             return Err(Error::Run(e.to_string()));
+         }
++        crate::profile::l12(b"t", 2);
+         ex.exec_node(node, u, t0, t1, false, entries[c].params.as_deref())
+     })
+ }
+--- base/rust/earthsci-integrator/src/schedule_direct.rs
++++ patched/rust/earthsci-integrator/src/schedule_direct.rs
+@@ -317,6 +317,7 @@
+                 continue;
+             }
+             crate::profile::round(at.len());
++            crate::profile::l12(b"t", 2);
+             let i = match pos {
+                 Pos::Limits => {
+                     let docs = run.evaluate(span_docs(after), &at, &m, false, &[]);
+--- base/rust/earthsci-integrator/src/solve_lanes.rs
++++ patched/rust/earthsci-integrator/src/solve_lanes.rs
+@@ -120,6 +120,7 @@
+                 }
+                 ended = false;
+                 crate::profile::round(waiting.len());
++                crate::profile::l12(b"t", 1);
+                 let mut calls: Vec<&Request> =
+                     (posted.iter().map(|&(n, c)| &g.requests[n][c])).collect();
+                 if let (Some(width), Some(&first)) = (batch, calls.first()) {
