@@ -7,6 +7,8 @@ Measuring tools for EarthSciML/EarthSciIntegrator#547 (Linux, x86-64, glibc). No
   `L12_BLOCKS=load` (what loading builds), `run` (what the runs allocate), `all`, `rs` and `rb` (the runs' pieces up to and above 1 kB).
 - `trace.c`: a library to preload that records every allocation of some columns by call stack and by how long it lives.
 - `sites.py`, `table.py`: name the callers and print the table.
+- `lasting.py`: names the owners of the pieces that outlive a request, from a trace of two requests with
+  `TRACE_LASTING=1 TRACE_START=1 TRACE_MOST=1024 TRACE_FROM=0 TRACE_TO=6` (pieces up to 1 kB made before the seventh column).
 - `blocks.py`: compares the allocator's settings with many processes on one node.
 - `thp.c`: which ways of asking for memory land in huge pages.
 

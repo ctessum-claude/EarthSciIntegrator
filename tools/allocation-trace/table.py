@@ -26,7 +26,7 @@ for v,fr in S:
     fr=[f for f in fr if 'L12' not in f[0] and 'Blocks' not in f[0] and 'run_plan.rs' not in f[1]]
     k=next((f for f in fr if ours(f)),None)
     if k is None: nos+=sum(b); k=(fr[0][0] if fr else '?','none')
-    name=next((nm(f[0]) for f in fr[fr.index(k):] if f[1].split(':')[0]==k[1].split(':')[0] and '{closure' not in f[0]),nm(k[0])); fl=k[1].split('/')[-1]; file=fl.split(':')[0]
+    name=next((nm(f[0]) for f in (fr[fr.index(k):] if k in fr else []) if f[1].split(':')[0]==k[1].split(':')[0] and '{closure' not in f[0]),nm(k[0])); fl=k[1].split('/')[-1]; file=fl.split(':')[0]
     key=(name.split('<')[0] or name,file,fl.split(':')[1].split(' ')[0] if ':' in fl else '')
     a=A.setdefault(key,[0,0,1<<60,0,[0]*6,[0]*6]); a[0]+=sum(n); a[1]+=sum(b); a[2]=min(a[2],lo); a[3]=max(a[3],hi)
     for i in range(6): a[4][i]+=n[i]; a[5][i]+=b[i]
