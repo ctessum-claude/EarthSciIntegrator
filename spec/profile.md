@@ -43,6 +43,8 @@ Times are seconds of wall time (`null` without a clock, and for the nodes and do
 
 `run.group_samples`, in the Rust runtime when a subcycle's group sampled any, counts the samples taken inside groups (spec/methods.md §18.5): `held_inputs` and `switching_values`, each with `group`, those evaluated at the group's cells, and `domain`, those evaluated over the whole domain, including when the producer has no evaluation at cells.
 
+`run.lane_inputs`, in the Rust runtime when a lane program was called for cells of groups, counts the lanes of those calls by how their inputs were written where the program reads them: `written`, those given every input, and `kept`, those given only the inputs that change between the evaluations of a solve, the others being as an earlier call left them. A lane gives the same values either way.
+
 When Rust runs the lowered `xla_step` backend, `run.xla_step_runs` counts those runs. Their run time and macro steps are included in the totals. The lowered backend provides no node, document, solve, leaf or subcycle rows.
 
 ## 3. What is counted

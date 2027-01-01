@@ -20,7 +20,7 @@ use crate::forcing::ForcingTimeline;
 use crate::operator::MatrixStorage;
 use crate::planned::{Document, PlannedOperator};
 use crate::Scalar;
-use earthsci_ast::{LaneInputs, LaneKind, LaneProgram, RhsWorkspace};
+use earthsci_ast::{LaneBlock, LaneInputs, LaneKind, LaneProgram, LaneState, RhsWorkspace};
 use earthsci_integrator_planner::numeric::Program;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -60,13 +60,14 @@ struct Scratch {
     du: Vec<f64>,
     p: Vec<f64>,
     cells: Vec<i32>,
+    /// The times of a call's lanes.
+    ts: Vec<f64>,
 }
 
-/// The lanes' `u` and `aux`, and per lane whose unchanged elements they hold
-/// ([`Unchanged::id`]; 0: none that is known).
+/// The lanes' `u` and `aux`, where the program reads them, and per lane whose
+/// unchanged elements they hold ([`Unchanged::id`]; 0: none that is known).
 struct LaneStates {
-    u: Vec<f64>,
-    aux: Vec<f64>,
+    state: LaneState,
     held: Vec<u64>,
 }
 
@@ -76,22 +77,24 @@ impl LaneStates {
     /// call. Returns whether it held them.
     fn fill(&mut self, doc: &LaneDoc, cap: usize, l: usize, r: &Request) -> bool {
         let at = |of: &[(usize, Source)], k: usize| of[k].0 * cap + l;
+        let (u, aux) =
+            (self.state.values_mut().expect("lent when it was made")).split_at_mut(doc.u_len);
         if let Some(of) = &r.unchanged {
-            if self.held[l] == of.id {
+            if self.held[l] == of.id && !REWRITE_INPUTS.get() {
                 for &k in of.but.iter() {
-                    self.u[at(&doc.u_fill, k)] = r.u[k];
+                    u[at(&doc.u_fill, k)] = r.u[k];
                 }
                 debug_assert!((r.u.iter().enumerate())
-                    .all(|(k, v)| self.u[at(&doc.u_fill, k)].to_bits() == v.to_bits()));
+                    .all(|(k, v)| u[at(&doc.u_fill, k)].to_bits() == v.to_bits()));
                 return true;
             }
         }
         self.held[l] = r.unchanged.as_ref().map_or(0, |of| of.id);
         for (k, v) in r.u.iter().enumerate() {
-            self.u[at(&doc.u_fill, k)] = *v;
+            u[at(&doc.u_fill, k)] = *v;
         }
         for (k, v) in r.aux.iter().enumerate() {
-            self.aux[at(&doc.aux_fill, k)] = *v;
+            aux[at(&doc.aux_fill, k)] = *v;
         }
         false
     }
@@ -184,14 +187,31 @@ impl LaneDoc {
             du: vec![0.0; self.u_len],
             p: vec![0.0; self.p_of.len()],
             cells: vec![1; d.max(1) * self.lanes.capacity()],
+            ts: Vec::with_capacity(self.lanes.capacity()),
         })
     }
 
-    /// States of lanes that hold nothing yet.
+    /// States of lanes that hold nothing yet. The blocks that the lanes are
+    /// given values of are lent here, so that a call is refused when the
+    /// program reads another.
     fn states(&self) -> LaneStates {
+        let layout = self.lanes.layout();
+        // A plan in binary32 is refused when it is loaded.
+        let mut state = self.lanes.lane_state().expect("a binary64 program");
+        let of = |blocks: &[LaneBlock], fills: &[(usize, Source)]| -> Vec<bool> {
+            let given = |b: &LaneBlock| {
+                let block = b.offset..b.offset + b.extents.iter().product::<usize>();
+                fills.iter().any(|(at, _)| block.contains(at))
+            };
+            blocks.iter().map(given).collect()
+        };
+        let mut given = of(&layout.u, &self.u_fill);
+        given.extend(of(&layout.aux, &self.aux_fill));
+        for (k, _) in given.iter().enumerate().filter(|(_, given)| **given) {
+            state.block_mut(k);
+        }
         LaneStates {
-            u: vec![0.0; self.u_len],
-            aux: vec![0.0; self.aux_len],
+            state,
             held: vec![0; self.lanes.capacity()],
         }
     }
@@ -222,10 +242,11 @@ impl LaneDoc {
         let cap = self.lanes.capacity();
         let d = coords.first().map_or(0, Vec::len);
         let mut s = self.scratch(d);
+        // A lane past the last cell holds the first one's values.
         let put = |buf: &mut [f64], fills: &[(usize, Source)]| {
             for &(off, src) in fills {
-                for l in 0..nb {
-                    let k = at + l;
+                for l in 0..cap {
+                    let k = at + if l < nb { l } else { 0 };
                     buf[off * cap + l] = match src {
                         Source::Leaf(i) => x[i * m + k].to_f64(),
                         Source::Model(start) => bg[start + cells[k]].to_f64(),
@@ -234,8 +255,12 @@ impl LaneDoc {
             }
         };
         s.states.held.fill(0);
-        put(&mut s.states.u, &self.u_fill);
-        put(&mut s.states.aux, &self.aux_fill);
+        let (u, aux) =
+            (s.states.state.values_mut().expect("lent when it was made")).split_at_mut(self.u_len);
+        put(u, &self.u_fill);
+        put(aux, &self.aux_fill);
+        s.ts.clear();
+        s.ts.resize(nb, t);
         for l in 0..nb {
             s.cells[l * d..(l + 1) * d].copy_from_slice(&coords[cells[at + l]]);
         }
@@ -252,11 +277,10 @@ impl LaneDoc {
             .forcing_set(&self.prog, timeline.at(t), p)
             .and_then(|fs| {
                 crate::profile::lane_document(&self.label, nb, || {
-                    self.lanes.eval_into(
-                        &s.states.u,
-                        &s.states.aux,
+                    self.lanes.eval_state_into(
+                        &mut s.states.state,
                         &s.p,
-                        t,
+                        &s.ts,
                         &fs,
                         &s.cells[..d * nb],
                         nb,
@@ -1101,14 +1125,15 @@ impl LaneDoc {
         }
         let cap = self.lanes.capacity();
         let nb = chunk.len();
-        let mut ts = Vec::with_capacity(nb);
         let Scratch {
             ws,
             states,
             du,
             p,
             cells,
+            ts,
         } = s;
+        ts.clear();
         let (states, own) = match kept {
             Some(OwnBuffers { states, own }) => (states, own.as_ref().map(|own| &own.values)),
             None => (states, None),
@@ -1130,17 +1155,18 @@ impl LaneDoc {
         if held != 0 {
             LANES_KEPT.fetch_add(held, std::sync::atomic::Ordering::Relaxed);
         }
+        crate::profile::lane_inputs(held, nb - held);
         chunk[0].inputs.write(p);
-        let (u, aux, cells) = (&states.u, &states.aux, &cells[..d * nb]);
+        let (state, cells) = (&mut states.state, &cells[..d * nb]);
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::profile::lane_document(&self.label, read, || match own {
             None => {
                 let fs = &chunk[0].inputs.fs;
-                (self.lanes).eval_times_into(u, aux, p, &ts, fs, cells, nb, du, ws)
+                (self.lanes).eval_state_into(state, p, ts, fs, cells, nb, du, ws)
             }
             Some(own) => {
-                (self.lanes).eval_gathered_times_into(u, aux, own, p, &ts, cells, nb, du, ws)
+                (self.lanes).eval_gathered_state_into(state, own, p, ts, cells, nb, du, ws)
             }
         })
         .map_err(|e| ChunkFault {
@@ -1164,6 +1190,17 @@ pub static LANES_REGROUPED_BY_TIME: std::sync::atomic::AtomicUsize =
 /// were given its changed elements alone, over the process: how the tests see
 /// that the path was taken.
 pub static LANES_KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static REWRITE_INPUTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: whether this thread's calls give every lane all of its inputs,
+/// whatever it holds from an earlier call.
+#[doc(hidden)]
+pub fn test_rewrite_inputs(all: bool) {
+    REWRITE_INPUTS.set(all);
+}
 
 /// The largest number of lanes a lane-program call at a grouped subcycle's
 /// cells has served, over the process: how the tests see that groups share

@@ -953,6 +953,37 @@ fn check_lockstep_variants(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &
     }
 }
 
+/// A lane that is given all its inputs at every call gives the bits of one
+/// that is given only what changed since an earlier call. The profile says
+/// which were.
+fn check_rewritten_inputs(spec: &RunSpec<f64>, alone: &ForwardRun<f64>, case: &str) {
+    let _profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+    spec.set_min_lockstep_lanes(2);
+    spec.set_threads(1);
+    spec.set_lanes(64);
+    let enabled = profile::enabled();
+    profile::set_enabled(true);
+    let counts = || {
+        let n = &profile::report()["run"]["lane_inputs"];
+        [&n["written"], &n["kept"]].map(|n| n.as_u64().unwrap_or(0))
+    };
+    for rewrite in [true, false] {
+        let before = counts();
+        earthsci_integrator::lanes::test_rewrite_inputs(rewrite);
+        let run = spec.forward_with_history(&spec.u0(), &spec.problem.p);
+        earthsci_integrator::lanes::test_rewrite_inputs(false);
+        let after = counts();
+        let what = format!("{case}, every input written again: {rewrite}");
+        assert_bitwise(alone, &run.unwrap_or_else(|e| panic!("{what}: {e}")), &what);
+        assert!(after[0] > before[0], "{what}: no lane given its inputs");
+        // `relax_snap`'s solves make one evaluation each.
+        if !rewrite && case != "relax_snap" {
+            assert!(after[1] > before[1], "{what}: no lane kept any");
+        }
+    }
+    profile::set_enabled(enabled);
+}
+
 /// D231, spec/partitioning.md §3.1 rule 5: a group whose integration
 /// fails ends its lane alone; the run in batches returns the error of the
 /// run of every group alone (the first failed group's, in group order).
@@ -1835,6 +1866,7 @@ fn lockstep_nodes_match_groups_alone() {
                 case == "relax_snap" || earthsci_integrator::lanes::LANES_KEPT.load(Relaxed) > kept,
                 "{case}: no lane kept what a pass does not change"
             );
+            check_rewritten_inputs(&spec, &alone, case);
         }
         let n = earthsci_integrator::lanes::NODE_LANES_SERVED.load(Relaxed) - case_served;
         eprintln!("{case}: {n} evaluations served by node rounds");

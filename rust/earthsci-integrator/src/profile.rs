@@ -293,6 +293,9 @@ struct Table {
     /// Samples taken inside a group, by [`Sample`]: at its cells, and over
     /// the whole domain.
     group_samples: [[u64; 2]; 2],
+    /// Lanes of calls at cells ([`lane_inputs`]): those that held what does
+    /// not change, and those given every input.
+    lane_inputs: [u64; 2],
 }
 
 /// What a group samples and holds (spec/methods.md §18.5).
@@ -406,6 +409,17 @@ pub(crate) fn macro_steps(n: usize) {
 pub(crate) fn group_sample(what: Sample, whole: bool) {
     if enabled() {
         table().group_samples[what as usize][usize::from(whole)] += 1;
+    }
+}
+
+/// Counts the lanes of a lane-program call at cells by how their inputs were
+/// written where the program reads them: of `kept` only those that change
+/// between the evaluations of a solve, of `written` all.
+pub(crate) fn lane_inputs(kept: usize, written: usize) {
+    if enabled() {
+        let n = &mut table().lane_inputs;
+        n[0] += kept as u64;
+        n[1] += written as u64;
     }
 }
 
@@ -776,6 +790,11 @@ pub fn report() -> Value {
     if !samples.is_empty() {
         run.insert("group_samples".into(), Value::Object(samples));
     }
+    let [kept, written] = t.lane_inputs;
+    if kept + written > 0 {
+        let n = json!({"kept": kept, "written": written});
+        run.insert("lane_inputs".into(), n);
+    }
     json!({
         "format": "earthsci-integrator profile",
         "version": FORMAT_VERSION,
@@ -828,6 +847,14 @@ pub fn format_table(r: &Value) -> String {
             "  {what} sampled inside groups: {} at the group's cells, {} over the whole domain",
             u(&n["group"]),
             u(&n["domain"])
+        );
+    }
+    if let Some(n) = run.get("lane_inputs") {
+        let _ = writeln!(
+            o,
+            "  inputs of lanes at cells: {} given all, {} only those that change",
+            u(&n["written"]),
+            u(&n["kept"])
         );
     }
     let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
