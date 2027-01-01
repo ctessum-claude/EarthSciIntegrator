@@ -17,6 +17,7 @@
 //! operators' writes ([`crate::leaf::Bound`]). Parameters are the flattened model's scalar
 //! parameters in code-point order of their names, at their defaults.
 
+use crate::algebraic::{emptied, Lent, Spare};
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
     plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
@@ -867,6 +868,8 @@ struct ParamScopes {
     sets: Vec<Option<ScopedSets>>,
     /// Idle binding buffers for scopes without array parameters, by scope id.
     copies: Vec<(u64, Vec<f64>)>,
+    /// Empty lists of ended [`BoundParams`], for the next.
+    spare_restores: Vec<Vec<(usize, f64)>>,
 }
 
 /// How many forcing sets a thread, and a scope, keeps per array inputs: a
@@ -1462,12 +1465,11 @@ impl BoundParamBuffer {
                 p.to_vec()
             });
             let pool = scope.map(|(source, pool)| {
+                let mut restore = c.spare_restores.pop().unwrap_or_default();
+                restore.extend(bound.map(|i| (i, p[i])));
                 c.bound.insert(
                     (values.as_ptr() as usize, values.len()),
-                    BoundParams {
-                        source,
-                        restore: bound.map(|i| (i, p[i])).collect(),
-                    },
+                    BoundParams { source, restore },
                 );
                 pool
             });
@@ -1498,10 +1500,11 @@ impl Drop for BoundParamBuffer {
         let at = (self.values.as_ptr() as usize, self.values.len());
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
-            let bound = c.bound.remove(&at).expect("bound parameters");
-            for (i, x) in bound.restore {
+            let mut bound = c.bound.remove(&at).expect("bound parameters");
+            for (i, x) in bound.restore.drain(..) {
                 self.values[i] = x;
             }
+            c.spare_restores.push(bound.restore);
             let values = std::mem::take(&mut self.values);
             match pool {
                 BindingPool::Shared(pool) => pool
@@ -2562,6 +2565,8 @@ pub(crate) struct ScopeCells {
     /// Per cell, the runs of the operator's written fields that lie on it
     /// ([`Program::cell_runs`]); `None` when the layout does not allow it.
     writes: Mutex<HashMap<Vec<i32>, Option<WriteRuns>>>,
+    /// The lists of these of right-hand sides that have ended.
+    written: Arc<Spare<WrittenAt>>,
     /// The document's lane programs over the sets, for a group run as a
     /// lane of a batch (D231); `None` inside when it has none.
     lanes: std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>,
@@ -2577,6 +2582,7 @@ impl ScopeCells {
             several: std::sync::OnceLock::new(),
             sets,
             writes: Mutex::new(HashMap::new()),
+            written: Default::default(),
             lanes: std::sync::OnceLock::new(),
             wide: Mutex::default(),
         })
@@ -2588,6 +2594,16 @@ type Alone<'a> = dyn Fn(&mut dyn FnMut(&[f64])) -> Result<(), String> + 'a;
 
 /// Runs `(canonical start, program offset, length)` of written fields.
 type WriteRuns = Arc<[(usize, usize, usize)]>;
+
+/// Those of each cell of one evaluation.
+#[derive(Default)]
+struct WrittenAt {
+    runs: Vec<WriteRuns>,
+    /// Where the lists of `runs` lie, when there are several cells.
+    seen: HashSet<usize>,
+}
+
+impl crate::algebraic::Refilled for WrittenAt {}
 
 /// How many cells one batch of an evaluation inside a [`CellScope`] of one
 /// cell holds, a group's of a grouped subcycle.
@@ -3415,38 +3431,36 @@ impl Document {
     /// always the same list for one document) on each of the cells: the
     /// only elements of an evaluation's result that are specified there.
     /// `None` outside such a scope, or when the layout does not allow it.
-    fn scoped_write_runs(&self, writes: &[(usize, usize, usize)]) -> Option<Vec<WriteRuns>> {
+    fn scoped_write_runs(&self, writes: &[(usize, usize, usize)]) -> Option<Lent<WrittenAt>> {
         // A shifted document's result is remapped from a whole-domain one.
         if self.remap.is_some() {
             return None;
         }
         let (sc, cells) = self.scope_cells()?;
-        self.cell_write_runs(&sc, &cells, writes).collect()
-    }
-
-    fn cell_write_runs<'a>(
-        &'a self,
-        sc: &'a ScopeCells,
-        cells: &'a [i32],
-        writes: &'a [(usize, usize, usize)],
-    ) -> impl Iterator<Item = Option<WriteRuns>> + 'a {
         let d = sc.sets.len();
-        // Repeated cells overwrite the same output rows in the cell program.
-        // Add each row once, and skip the set lookup for a single cell.
-        let mut seen = HashSet::new();
-        cells
-            .chunks_exact(d)
-            .filter(move |&cell| cells.len() <= d || seen.insert(cell))
-            .map(move |cell| {
-                let mut map = sc.writes.lock().expect("write runs");
-                if let Some(r) = map.get(cell) {
-                    return r.clone();
+        let mut at = Lent::of(Some(&sc.written));
+        let WrittenAt { runs, seen } = &mut *at;
+        runs.clear();
+        seen.clear();
+        let mut found = sc.writes.lock().expect("write runs");
+        for cell in cells.chunks_exact(d) {
+            let of = match found.get(cell) {
+                Some(of) => of.clone(),
+                None => {
+                    let of = self.prog.cell_runs(writes, &sc.sets, cell);
+                    let of: Option<WriteRuns> = of.map(Arc::from);
+                    found.insert(cell.to_vec(), of.clone());
+                    of
                 }
-                let r: Option<WriteRuns> =
-                    self.prog.cell_runs(writes, &sc.sets, cell).map(Arc::from);
-                map.insert(cell.to_vec(), r.clone());
-                r
-            })
+            }?;
+            // A repeated cell overwrites the same output rows in the cell
+            // program: each is added once. A cell has one list of runs.
+            if cells.len() <= d || seen.insert(of.as_ptr() as usize) {
+                runs.push(of);
+            }
+        }
+        drop(found);
+        Some(at)
     }
 
     /// The document's lane programs over the scope's sets, when they serve
@@ -3610,17 +3624,9 @@ impl Document {
         };
         crate::profile::document(&self.label, crate::profile::At::Domain, 0, || {
             let fs = self.inputs(Some(u), p, t)?;
-            let mut keep = Vec::new();
-            self.handed.values(false, &mut keep)?;
-            eval_state(
-                &self.prog,
-                u,
-                pv,
-                t,
-                &fs,
-                &self.handed.extra(extra, &keep),
-                g,
-            )
+            let keep = self.handed.values(false)?;
+            let extra = self.handed.extra(extra.iter().copied(), &keep);
+            eval_state(&self.prog, u, pv, t, &fs, &extra, g)
         })
     }
 
@@ -3731,9 +3737,8 @@ impl Document {
             ParamSource::Fixed(x) => x,
         };
         let fs = self.inputs::<f64>(None, p, t)?;
-        let mut keep = Vec::new();
-        self.handed.values(true, &mut keep)?;
-        let extra = self.handed.extra(&[], &keep);
+        let keep = self.handed.values(true)?;
+        let extra = self.handed.extra([], &keep);
         self.eval_scoped(sc, cells, read, pv, t, &fs, &extra, &keep, g)
     }
 
@@ -3808,8 +3813,7 @@ impl Document {
         };
         let fs = self.inputs(scoped.is_none().then_some(u), p, t)?;
         // §6.14: a reader's handed states.
-        let mut keep = Vec::new();
-        self.handed.values(scoped.is_some(), &mut keep)?;
+        let keep = self.handed.values(scoped.is_some())?;
         if self.holds() {
             // §5.4.1: the held states from the values held at the step's
             // start.
@@ -3823,11 +3827,13 @@ impl Document {
                 None => Ok(None),
             }
             };
-            let mut taken: Vec<(&Arc<HeldState>, Option<HeldValues>, &[usize])> = Vec::new();
+            // At most one of each.
+            type Taken<'a> = (&'a Arc<HeldState>, Option<HeldValues>, &'a [usize]);
+            let mut taken: [Option<Taken<'_>>; 2] = [None, None];
             match &self.held {
                 None => {}
                 Some((state, HeldBinding::State(offs))) => {
-                    taken.push((state, current(state)?, offs))
+                    taken[0] = Some((state, current(state)?, offs))
                 }
                 Some((state, HeldBinding::Array(slots))) => {
                     let current = current(state)?;
@@ -3845,6 +3851,7 @@ impl Document {
                         Some(holds) => holds.forcing_set(id(state), fs.epoch(), fill)?,
                         None => fill()?,
                     };
+                    let extra = self.handed.extra([], &keep);
                     if let Some((sc, cells)) = scoped {
                         return self.eval_scoped(
                             &sc,
@@ -3853,30 +3860,22 @@ impl Document {
                             pv,
                             t,
                             &set,
-                            &self.handed.extra(&[], &keep),
+                            &extra,
                             &keep,
                             g,
                         );
                     }
-                    return eval_state(
-                        &self.prog,
-                        u,
-                        pv,
-                        t,
-                        &set,
-                        &self.handed.extra(&[], &keep),
-                        g,
-                    );
+                    return eval_state(&self.prog, u, pv, t, &set, &extra, g);
                 }
             }
             if let Some((state, offs)) = &self.held_once {
-                taken.push((state, current(state)?, offs));
+                taken[1] = Some((state, current(state)?, offs));
             }
-            let mut extra: Vec<(usize, &[f64])> = Vec::new();
-            for (state, current, offs) in &taken {
+            let extra = taken.iter().flatten().flat_map(|(state, current, offs)| {
                 let vals = current.as_deref().unwrap_or(&state.initial);
-                extra.extend(offs.iter().zip(vals).map(|(&o, v)| (o, v.as_slice())));
-            }
+                offs.iter().zip(vals).map(|(&o, v)| (o, v.as_slice()))
+            });
+            let extra = self.handed.extra(extra, &keep);
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
                     &sc,
@@ -3885,22 +3884,15 @@ impl Document {
                     pv,
                     t,
                     &fs,
-                    &self.handed.extra(&extra, &keep),
+                    &extra,
                     &keep,
                     g,
                 );
             }
-            return eval_state(
-                &self.prog,
-                u,
-                pv,
-                t,
-                &fs,
-                &self.handed.extra(&extra, &keep),
-                g,
-            );
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() && self.shifts.is_empty() {
+            let extra = self.handed.extra([], &keep);
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
                     &sc,
@@ -3909,12 +3901,12 @@ impl Document {
                     pv,
                     t,
                     &fs,
-                    &self.handed.extra(&[], &keep),
+                    &extra,
                     &keep,
                     g,
                 );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &self.handed.extra(&[], &keep), g);
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout; a shifted product
@@ -3928,12 +3920,8 @@ impl Document {
                     .collect()
             })
             .collect();
-        let extra: Vec<(usize, &[f64])> = self
-            .shifts
-            .iter()
-            .zip(&vals)
-            .map(|(&(off, _, _), v)| (off, &v[..]))
-            .collect();
+        let extra = (self.shifts.iter().zip(&vals)).map(|(&(off, _, _), v)| (off, &v[..]));
+        let extra = self.handed.extra(extra, &keep);
         let Some((blocks, n)) = self.remap.as_ref() else {
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
@@ -3943,20 +3931,12 @@ impl Document {
                     pv,
                     t,
                     &fs,
-                    &self.handed.extra(&extra, &keep),
+                    &extra,
                     &keep,
                     g,
                 );
             }
-            return eval_state(
-                &self.prog,
-                u,
-                pv,
-                t,
-                &fs,
-                &self.handed.extra(&extra, &keep),
-                g,
-            );
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         };
         let remap = |du: &[f64]| {
             let mut out = vec![0.0; *n];
@@ -3973,20 +3953,12 @@ impl Document {
                 pv,
                 t,
                 &fs,
-                &self.handed.extra(&extra, &keep),
+                &extra,
                 &keep,
                 remap,
             );
         }
-        eval_state(
-            &self.prog,
-            u,
-            pv,
-            t,
-            &fs,
-            &self.handed.extra(&extra, &keep),
-            remap,
-        )
+        eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
     }
 
     /// Reads the shifts of `p` past the plan's parameters into this shifted
@@ -4256,15 +4228,32 @@ fn cell_position(index: &crate::operator::CellEntries, cell: &[i32]) -> Option<u
 enum ScopedEntries<'a> {
     /// Those of one cell, at its position in the index.
     Cell(Arc<crate::operator::CellEntries>, usize),
-    Cells(Cow<'a, [JacobianEntry]>),
+    /// Those of every cell.
+    All(&'a [JacobianEntry]),
+    /// Those of several cells ([`entries_at_cells`]).
+    At(Lent<SelectedEntries>),
 }
+
+/// The entries selected at several cells and the lists they are found with,
+/// which the next selection fills again.
+#[derive(Debug, Default)]
+pub(crate) struct SelectedEntries {
+    at: Vec<JacobianEntry>,
+    /// The cells met, then the rows of their entries.
+    seen: HashSet<usize>,
+    /// The memory of the list of the cells' entries.
+    groups: Vec<&'static [JacobianEntry]>,
+}
+
+impl crate::algebraic::Refilled for SelectedEntries {}
 
 impl std::ops::Deref for ScopedEntries<'_> {
     type Target = [JacobianEntry];
     fn deref(&self) -> &[JacobianEntry] {
         match self {
             Self::Cell(index, pos) => &index.cells[pos],
-            Self::Cells(entries) => entries,
+            Self::All(entries) => entries,
+            Self::At(selected) => &selected.at,
         }
     }
 }
@@ -4275,10 +4264,17 @@ fn entries_at_cells<'a>(
     all: &'a [JacobianEntry],
     index: &crate::operator::CellEntries,
     cells: &[i32],
-) -> Option<Cow<'a, [JacobianEntry]>> {
+) -> Option<ScopedEntries<'a>> {
     let d = index.extents.len().max(1);
-    let mut seen = HashSet::new();
-    let mut groups = Vec::new();
+    let mut selected = Lent::of(Some(&index.selected));
+    let SelectedEntries {
+        at,
+        seen,
+        groups: spare,
+    } = &mut *selected;
+    at.clear();
+    seen.clear();
+    let mut groups: Vec<&[JacobianEntry]> = std::mem::take(spare);
     let mut count = 0;
     for cell in cells.chunks(d) {
         let pos = cell_position(index, cell)?;
@@ -4292,10 +4288,13 @@ fn entries_at_cells<'a>(
     }
     // A team part's DOFs already restrict its entries to the scope.
     if count == all.len() {
-        return Some(Cow::Borrowed(all));
+        *spare = emptied(groups);
+        return Some(ScopedEntries::All(all));
     }
     if let [group] = groups.as_slice() {
-        return Some(Cow::Owned(group.to_vec()));
+        at.extend_from_slice(group);
+        *spare = emptied(groups);
+        return Some(ScopedEntries::At(selected));
     }
     if scan_scoped_entries(all.len(), count, groups.len()) {
         #[cfg(test)]
@@ -4303,25 +4302,25 @@ fn entries_at_cells<'a>(
         // Every entry in a row belongs to the same cell. Reuse the set of
         // seen cells to record their rows and scan in the original order.
         seen.clear();
-        seen.extend(groups.into_iter().flatten().map(|&(_, row, _)| row));
-        let mut at = Vec::with_capacity(count);
+        seen.extend(groups.iter().copied().flatten().map(|&(_, row, _)| row));
+        *spare = emptied(groups);
         at.extend(
             all.iter()
                 .copied()
                 .filter(|&(_, row, _)| seen.contains(&row)),
         );
-        return Some(Cow::Owned(at));
+        return Some(ScopedEntries::At(selected));
     }
     // Each bucket's first entry gives it a unique position in the merge.
     let mut next = BinaryHeap::from(groups.into_iter().map(Reverse).collect::<Vec<_>>());
-    let mut at = Vec::with_capacity(count);
     while let Some(Reverse(group)) = next.pop() {
         at.push(group[0]);
         if group.len() > 1 {
             next.push(Reverse(&group[1..]));
         }
     }
-    Some(Cow::Owned(at))
+    *spare = emptied(next.into_vec());
+    Some(ScopedEntries::At(selected))
 }
 
 /// An operator's elimination order of a leaf's variables and the entries
@@ -4861,6 +4860,7 @@ impl PlannedOperator {
             Some(Arc::new(crate::operator::CellEntries {
                 extents,
                 cells: by,
+                selected: Default::default(),
             }))
         };
         let index = match kept {
@@ -4883,7 +4883,7 @@ impl PlannedOperator {
                 return Some(ScopedEntries::Cell(index, pos));
             }
         }
-        entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
+        entries_at_cells(all, &index, cells)
     }
 
     /// The extents along the cell axes `axes` of the operator's states that
@@ -5406,14 +5406,10 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // Element f (column-major over `ext`) lies in the cell its
             // indices along the cell axes give, column-major over them.
             for f in dofs[lo..hi].iter().map(|&j| j - start) {
-                let (mut rest, mut idx) = (f, vec![0; ext.len()]);
-                for (i, &n) in ext.iter().enumerate() {
-                    idx[i] = rest % n;
-                    rest /= n;
-                }
                 let (mut cell, mut stride) = (0, 1);
                 for &d in &at {
-                    cell += idx[d] * stride;
+                    let before: usize = ext[..d].iter().product();
+                    cell += f / before % ext[d] * stride;
                     stride *= ext[d];
                 }
                 cells.push(cell);
@@ -5844,7 +5840,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             };
             match &rows {
                 Some(rows) => {
-                    for runs in rows {
+                    for runs in &rows.runs {
                         for r in runs.iter() {
                             add(out, r);
                         }
@@ -9601,9 +9597,8 @@ impl DocCells {
             ParamSource::Fixed(x) => x,
         };
         let fs = d.inputs::<f64>(None, p, t)?;
-        let mut keep = Vec::new();
-        d.handed.values(true, &mut keep)?;
-        let extra = d.handed.extra(&[], &keep);
+        let keep = d.handed.values(true)?;
+        let extra = d.handed.extra([], &keep);
         let popped = self.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
         d.handed.fill_cells(&keep, &mut s);
@@ -9652,9 +9647,8 @@ impl DocCells {
                 };
                 let fs = d.inputs::<f64>(None, p, t)?;
                 // §6.13 (D269): its invariant states, at the cells.
-                let mut keep = Vec::new();
-                d.handed.values(true, &mut keep)?;
-                let extra = d.handed.extra(&[], &keep);
+                let keep = d.handed.values(true)?;
+                let extra = d.handed.extra([], &keep);
                 // D252: a lane's run of a node round takes its cells' columns served
                 // with the other lanes' requests; a document with no lane programs
                 // over the sets evaluates as alone.
@@ -11740,9 +11734,10 @@ mod tests {
         let index = crate::operator::CellEntries {
             extents: vec![4],
             cells: HashMap::from([(1, vec![all[0], all[2]]), (3, vec![all[1], all[3]])]),
+            selected: Default::default(),
         };
         let selected = entries_at_cells(&all, &index, &[2, 4]).unwrap();
-        assert!(std::ptr::eq(selected.as_ref(), &all[..]));
+        assert!(std::ptr::eq(&selected[..], &all[..]));
     }
 
     #[test]
@@ -11751,6 +11746,7 @@ mod tests {
         let index = crate::operator::CellEntries {
             extents: vec![all.len()],
             cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+            selected: Default::default(),
         };
         // One entry per cell. The scope covers only half the entries and
         // supplies its cells in reverse order, with one repeated cell.
@@ -11758,7 +11754,7 @@ mod tests {
         cells.push(64);
         assert!(scan_scoped_entries(all.len(), 64, 64));
         let selected = entries_at_cells(&all, &index, &cells).unwrap();
-        assert_eq!(selected.as_ref(), &all[..64]);
+        assert_eq!(&selected[..], &all[..64]);
         assert!(!scan_scoped_entries(all.len(), 2, 2));
     }
 
@@ -11768,13 +11764,14 @@ mod tests {
         let index = crate::operator::CellEntries {
             extents: vec![all.len()],
             cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+            selected: Default::default(),
         };
         // 20% coverage, with an estimated 64 * 6 heap steps for 320 entries.
         let cells: Vec<_> = (1..=64).rev().collect();
         SCANNED_SCOPED_ENTRIES.set(false);
         let selected = entries_at_cells(&all, &index, &cells).unwrap();
         assert!(SCANNED_SCOPED_ENTRIES.get());
-        assert_eq!(selected.as_ref(), &all[..64]);
+        assert_eq!(&selected[..], &all[..64]);
     }
 
     /// `Operator::held_in_group` takes a document with an evaluation at the

@@ -16,6 +16,7 @@
 //! `shard` a unit's cells step together and are evaluated `capacity` at a
 //! time; a remainder is padded by the program (rule 2).
 
+use crate::algebraic::Spare;
 use crate::forcing::ForcingTimeline;
 use crate::operator::MatrixStorage;
 use crate::planned::{Document, PlannedOperator};
@@ -597,7 +598,7 @@ pub(crate) struct Request {
     u: Vec<f64>,
     aux: Vec<f64>,
     t: f64,
-    inputs: Arc<Inputs>,
+    inputs: SharedInputs,
     /// What the lane has of its own in the programs with that id
     /// ([`ColumnPrograms::gather`]), found once for its inputs.
     own: std::cell::RefCell<Option<(u64, OwnLane)>>,
@@ -605,6 +606,7 @@ pub(crate) struct Request {
 
 /// What the evaluations of a document in one column at one time of the
 /// forcing have in common, shared by their requests.
+#[derive(Default)]
 pub(crate) struct Inputs {
     /// Unlike that of any others of the process.
     id: u64,
@@ -613,7 +615,35 @@ pub(crate) struct Inputs {
     /// a plan declares the parameters of the whole model, and reads few of them.
     reads: Option<Arc<[usize]>>,
     p: Vec<f64>,
-    fs: earthsci_ast::ForcingSet,
+    /// `None` only in spare ones.
+    fs: Option<earthsci_ast::ForcingSet>,
+}
+
+/// [`Inputs`] as the requests of one evaluation hold them. The last holder
+/// gives them back to the document's spare ones, without the forcing set.
+#[derive(Clone)]
+pub(crate) struct SharedInputs {
+    /// `None` only while it is dropped.
+    of: Option<Arc<Inputs>>,
+    home: Option<Arc<Spare<Arc<Inputs>>>>,
+}
+
+impl std::ops::Deref for SharedInputs {
+    type Target = Inputs;
+    fn deref(&self) -> &Inputs {
+        self.of.as_ref().expect("held until it is dropped")
+    }
+}
+
+impl Drop for SharedInputs {
+    fn drop(&mut self) {
+        if let (Some(mut of), Some(home)) = (self.of.take(), &self.home) {
+            if let Some(inputs) = Arc::get_mut(&mut of) {
+                inputs.fs = None;
+                home.give(of);
+            }
+        }
+    }
 }
 
 /// Whether a program that reads the ranges `reads` (offset, length; ascending)
@@ -633,29 +663,39 @@ fn unique_id() -> u64 {
 
 impl Inputs {
     /// The inputs of a document of `n` parameters, `p` of each place, that may
-    /// read those at `reads` (`None`: any).
-    pub(crate) fn new(
+    /// read those at `reads` (`None`: any), in spare ones of `home`.
+    fn shared(
+        home: Option<&Arc<Spare<Arc<Inputs>>>>,
         n: usize,
         p: impl Fn(usize) -> f64,
         reads: Option<&Arc<[usize]>>,
         fs: &earthsci_ast::ForcingSet,
-    ) -> Inputs {
-        Inputs {
-            id: unique_id(),
-            reads: reads.cloned(),
-            p: match reads {
-                Some(reads) => reads.iter().map(|&k| p(k)).collect(),
-                None => (0..n).map(p).collect(),
-            },
-            fs: fs.clone(),
+    ) -> SharedInputs {
+        let mut of = home.map(|h| h.take()).unwrap_or_default();
+        let inputs = Arc::get_mut(&mut of).expect("no one else holds spare inputs");
+        inputs.id = unique_id();
+        inputs.reads = reads.cloned();
+        inputs.p.clear();
+        match reads {
+            Some(reads) => inputs.p.extend(reads.iter().map(|&k| p(k))),
+            None => inputs.p.extend((0..n).map(p)),
         }
+        inputs.fs = Some(fs.clone());
+        SharedInputs {
+            of: Some(of),
+            home: home.cloned(),
+        }
+    }
+
+    fn forcing(&self) -> &earthsci_ast::ForcingSet {
+        self.fs.as_ref().expect("inputs in use")
     }
 
     /// Whether two inputs of one document are the same forcing set and, bit
     /// for bit, the same parameters.
     pub(crate) fn same(&self, other: &Inputs) -> bool {
         self.id == other.id
-            || self.fs.epoch() == other.fs.epoch()
+            || self.forcing().epoch() == other.forcing().epoch()
                 && self.p.len() == other.p.len()
                 && (self.p.iter().zip(&other.p)).all(|(a, b)| a.to_bits() == b.to_bits())
     }
@@ -681,14 +721,14 @@ impl Request {
     /// The forcing set and the values of the parameters the document reads.
     fn inputs_key(&self) -> InputKey {
         let bits = self.inputs.p.iter().map(|x| x.to_bits()).collect();
-        (self.inputs.fs.epoch(), bits)
+        (self.inputs.forcing().epoch(), bits)
     }
 
     /// Sets where the request evaluates: its inputs and the time.
-    pub(crate) fn set_at(&mut self, inputs: &Arc<Inputs>, t: f64) {
+    pub(crate) fn set_at(&mut self, inputs: &SharedInputs, t: f64) {
         self.t = t;
         if self.inputs.id != inputs.id {
-            self.inputs = Arc::clone(inputs);
+            self.inputs = inputs.clone();
             self.own.take();
         }
     }
@@ -803,7 +843,7 @@ impl LaneOps {
             u: col(&d.u_fill),
             aux: col(&d.aux_fill),
             t,
-            inputs: Arc::new(Inputs::new(d.p_of.len(), pv, None, &fs)),
+            inputs: Inputs::shared(None, d.p_of.len(), pv, None, &fs),
             own: Default::default(),
         })
     }
@@ -1047,7 +1087,7 @@ impl LaneDoc {
                     &s.aux,
                     &s.p,
                     &ts,
-                    &chunk[0].inputs.fs,
+                    chunk[0].inputs.forcing(),
                     &s.cells[..d * nb],
                     nb,
                     &mut s.du,
@@ -1489,6 +1529,8 @@ pub(crate) struct CellLanes {
     /// Per lane block, the whole-domain stride and storage origin of each
     /// lane set's axis.
     axes: Vec<Vec<(usize, i64)>>,
+    /// The inputs of requests that have ended, for the next ones.
+    spare_inputs: Arc<Spare<Arc<Inputs>>>,
     /// The cell's index range on each lane set.
     extents: Vec<(i64, i64)>,
     /// Set once a program has refused lanes at different times.
@@ -1666,9 +1708,9 @@ impl ColumnPrograms {
                     .flat_map(|r| r.target.coords().iter().copied())
                     .collect();
                 let mut own = doc.lanes.lane_inputs();
-                let (inputs, t) = (&*part[0].inputs, part[0].t);
+                let (inputs, t) = (&part[0].inputs, part[0].t);
                 (doc.lanes)
-                    .gather_lane_inputs(&mut own, &kept.p, t, &inputs.fs, &cells, part.len())
+                    .gather_lane_inputs(&mut own, &kept.p, t, inputs.forcing(), &cells, part.len())
                     .map_err(|e| format!("EarthSciAST lane inputs: {e}"))?;
                 let own = Arc::new(own);
                 for (lane, r) in part.iter().enumerate() {
@@ -1968,6 +2010,7 @@ impl CellLanes {
             gather,
             scatter,
             axes,
+            spare_inputs: Default::default(),
             extents,
             one_time: std::sync::atomic::AtomicBool::new(false),
             columns: Mutex::default(),
@@ -2000,6 +2043,7 @@ impl CellLanes {
                 gather: self.gather.clone(),
                 scatter: self.scatter.clone(),
                 axes: self.axes.clone(),
+                spare_inputs: Default::default(),
                 extents: self.extents.clone(),
                 one_time: std::sync::atomic::AtomicBool::new(false),
                 columns: Mutex::default(),
@@ -2046,7 +2090,7 @@ impl CellLanes {
             }
         }
         for (k, slot) in prog.forcing_slots().iter().enumerate() {
-            let (x, y) = (a.inputs.fs.buffer(k), b.inputs.fs.buffer(k));
+            let (x, y) = (a.inputs.forcing().buffer(k), b.inputs.forcing().buffer(k));
             // copy_lane_inputs requires shared arrays to have the same backing buffer.
             let shared = std::ptr::eq(x, y);
             COLUMN_BUFFER_OBSERVER.with(|observer| {
@@ -2107,16 +2151,22 @@ impl CellLanes {
                 .all(|(&c, &(lo, hi))| i64::from(c) >= lo && i64::from(c) <= hi)
     }
 
-    /// The places of the parameters the document may read, when they are known.
-    pub(crate) fn parameter_reads(&self) -> Option<&Arc<[usize]>> {
-        self.parameter_reads.as_ref()
-    }
-
     /// The inputs of an evaluation with the program's parameters `p` and the
     /// forcing set `fs`.
-    pub(crate) fn inputs(&self, p: &[f64], fs: &earthsci_ast::ForcingSet) -> Arc<Inputs> {
+    pub(crate) fn inputs(&self, p: &[f64], fs: &earthsci_ast::ForcingSet) -> SharedInputs {
+        self.inputs_of(p.len(), |k| p[k], fs)
+    }
+
+    /// As [`Self::inputs`], with the program's parameter `k` of `n` from
+    /// `p(k)`.
+    pub(crate) fn inputs_of(
+        &self,
+        n: usize,
+        p: impl Fn(usize) -> f64,
+        fs: &earthsci_ast::ForcingSet,
+    ) -> SharedInputs {
         let reads = self.parameter_reads.as_ref();
-        Arc::new(Inputs::new(p.len(), |k| p[k], reads, fs))
+        Inputs::shared(Some(&self.spare_inputs), n, p, reads, fs)
     }
 
     /// The request of an evaluation of the document at `cell` with the
@@ -2125,7 +2175,7 @@ impl CellLanes {
     pub(crate) fn request(
         self: &Arc<Self>,
         u: &[f64],
-        inputs: &Arc<Inputs>,
+        inputs: &SharedInputs,
         t: f64,
         cell: &[i32],
     ) -> Request {
@@ -2143,7 +2193,7 @@ impl CellLanes {
             u: col,
             aux: Vec::new(),
             t,
-            inputs: Arc::clone(inputs),
+            inputs: inputs.clone(),
             own: Default::default(),
         }
     }
@@ -2182,7 +2232,7 @@ impl CellLanes {
     }
 
     /// A request at `cell` whose column is zero.
-    pub(crate) fn empty_request(self: &Arc<Self>, inputs: &Arc<Inputs>, cell: &[i32]) -> Request {
+    pub(crate) fn empty_request(self: &Arc<Self>, inputs: &SharedInputs, cell: &[i32]) -> Request {
         Request {
             target: Target::Cells {
                 lanes: Arc::clone(self),
@@ -2191,7 +2241,7 @@ impl CellLanes {
             u: vec![0.0; self.gather.len()],
             aux: Vec::new(),
             t: 0.0,
-            inputs: Arc::clone(inputs),
+            inputs: inputs.clone(),
             own: Default::default(),
         }
     }
@@ -2792,7 +2842,7 @@ fn request_hash(r: &Request) -> u64 {
         }
     }
     put(r.t.to_bits());
-    put(r.inputs.fs.epoch());
+    put(r.inputs.forcing().epoch());
     r.inputs
         .p
         .iter()
@@ -2806,9 +2856,9 @@ impl NodeLane {
     #[cfg(test)]
     pub(crate) fn assert_shared_inputs(&self) {
         assert_eq!(self.pending.len(), 2);
-        assert!(Arc::ptr_eq(
-            &self.pending[0].inputs,
-            &self.pending[1].inputs
+        assert!(std::ptr::eq(
+            &*self.pending[0].inputs,
+            &*self.pending[1].inputs
         ));
     }
 
@@ -3307,8 +3357,8 @@ mod tests {
         let p = vec![1.0, 2.0, 3.0];
         let mut q = p.clone();
         q[place("M.c")] = 5.0;
-        let of = |p: &[f64], reads| Inputs::new(p.len(), |k| p[k], reads, &fs);
-        let written = |inputs: Inputs| {
+        let of = |p: &[f64], reads| Inputs::shared(None, p.len(), |k| p[k], reads, &fs);
+        let written = |inputs: SharedInputs| {
             let mut to = vec![-1.0; 3];
             inputs.write(&mut to);
             to

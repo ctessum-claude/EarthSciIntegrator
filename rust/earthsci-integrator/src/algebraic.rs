@@ -5,7 +5,7 @@
 
 use crate::config::{increment_element, increment_range_at};
 use crate::operator::Operator;
-use crate::solve_lanes::{run_lanes, LaneRequests, LaneRun};
+use crate::solve_lanes::{run_lanes, LaneRequests, LaneRun, TurnLists};
 use crate::tape::ActiveSet;
 use crate::{Error, Scalar};
 use earthsci_integrator_solvers::linalg::DenseLu;
@@ -1912,9 +1912,11 @@ pub struct SolveEntries {
     outcomes: Arc<Spare<SolveOutcome>>,
 }
 
-/// Buffers a node's solves have let go of, which its next solves take: as
-/// many as were ever in use at once.
-struct Spare<B>(Mutex<Vec<B>>);
+/// Buffers their last users have let go of (a node's solves, a document's
+/// evaluations), which the next ones take: as many as were ever in use at
+/// once.
+#[derive(Debug)]
+pub(crate) struct Spare<B>(Mutex<Vec<B>>);
 
 impl<B> Default for Spare<B> {
     fn default() -> Self {
@@ -1923,15 +1925,23 @@ impl<B> Default for Spare<B> {
 }
 
 impl<B: Default> Spare<B> {
-    fn take(&self) -> B {
+    pub(crate) fn take(&self) -> B {
         let spare = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
         spare.unwrap_or_default()
     }
 
-    fn give(&self, buffer: B) {
+    pub(crate) fn give(&self, buffer: B) {
         let mut spare = self.0.lock().unwrap_or_else(|e| e.into_inner());
         spare.push(buffer);
     }
+}
+
+/// An empty list in the memory of `list`, for elements of the same size that
+/// borrow for another time: how a list of borrowed values is kept after them.
+pub(crate) fn emptied<A, B>(mut list: Vec<A>) -> Vec<B> {
+    list.clear();
+    // The standard library collects a list's own iterator in its memory.
+    list.into_iter().map(|_| unreachable!("empty")).collect()
 }
 
 /// What a solve fills again each time and a node keeps between solves.
@@ -1954,7 +1964,7 @@ pub(crate) struct Lent<B: Refilled> {
 }
 
 impl<B: Refilled> Lent<B> {
-    fn of(home: Option<&Arc<Spare<B>>>) -> Self {
+    pub(crate) fn of(home: Option<&Arc<Spare<B>>>) -> Self {
         Lent {
             of: Some(home.map(|h| h.take()).unwrap_or_default()),
             home: home.cloned(),
@@ -5377,6 +5387,8 @@ struct RelaxRun {
     whole: bool,
     /// The passes begun and the blocks in them not yet in the profile.
     passes: (u64, u64),
+    /// The lists of the shared calls that this run is the first lane of.
+    turns: TurnLists,
 }
 
 impl Refilled for Box<RelaxRun> {
@@ -5722,6 +5734,10 @@ impl LaneRun for RelaxJob {
             lanes: Arc::clone(&self.columns.lanes),
             requests: std::mem::take(&mut self.columns.requests),
         })
+    }
+
+    fn lists(&mut self) -> &mut TurnLists {
+        &mut self.run.turns
     }
 
     fn waits_for(&self) -> Option<usize> {
@@ -7116,6 +7132,7 @@ mod relax_cell_tests {
                 cell_counts: Vec::new(),
                 whole: false,
                 passes: (0, 0),
+                turns: Default::default(),
             };
             run.init_active();
             run.begin_pass();
@@ -7962,5 +7979,19 @@ mod kept_buffers {
             solve(&method(9, none()), 9.0).unwrap();
         }
         assert!(lists > 0 && one(&node.values) == lists);
+    }
+
+    #[test]
+    fn an_emptied_list_keeps_its_memory() {
+        let values = [1.0, 2.0];
+        let mut list: Vec<(usize, &'static [f64])> = Vec::with_capacity(5);
+        let at = list.as_ptr() as usize;
+        for _ in 0..2 {
+            let mut lent: Vec<(usize, &[f64])> = list;
+            lent.push((3, &values[1..]));
+            list = emptied(lent);
+            assert_eq!((list.len(), list.capacity()), (0, 5));
+            assert_eq!(list.as_ptr() as usize, at);
+        }
     }
 }

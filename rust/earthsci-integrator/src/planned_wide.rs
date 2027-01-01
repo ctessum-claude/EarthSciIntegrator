@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::handed::{Buffers, Source, Store};
-use crate::lanes::{CellLanes, Inputs, Request};
+use crate::lanes::{CellLanes, Request, SharedInputs};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -110,7 +110,7 @@ pub(super) struct WideInputs {
     requests: HashMap<(usize, usize), Request>,
     /// The parameters and forcing of each column's last evaluation, kept while
     /// they are the same, as what the lanes find for them is.
-    of_column: HashMap<usize, Arc<Inputs>>,
+    of_column: HashMap<usize, SharedInputs>,
 }
 
 /// A document that a node's lanes evaluate.
@@ -127,7 +127,7 @@ pub(crate) struct WideDoc<'a> {
 struct Base<'a> {
     p: &'a [f64],
     forcing: &'a Forcing,
-    inputs: Result<Arc<Inputs>, String>,
+    inputs: Result<SharedInputs, String>,
 }
 
 impl<'a> Base<'a> {
@@ -139,7 +139,7 @@ impl<'a> Base<'a> {
         forcing: &'a Forcing,
         p: &'a [f64],
         own: &[(usize, usize)],
-        kept: Option<&Arc<Inputs>>,
+        kept: Option<&SharedInputs>,
     ) -> Self {
         let value = |i: usize| match doc.p_index[i] {
             _ if own.iter().any(|&(k, _)| k == i) => f64::NAN,
@@ -148,10 +148,10 @@ impl<'a> Base<'a> {
         };
         let fs = doc.array_inputs.forcing_set(&doc.prog, forcing, p);
         let inputs = fs.map(|fs| {
-            let new = Inputs::new(doc.p_index.len(), value, lanes.parameter_reads(), &fs);
+            let new = lanes.inputs_of(doc.p_index.len(), value, &fs);
             match kept.filter(|i| i.same(&new)) {
-                Some(kept) => Arc::clone(kept),
-                None => Arc::new(new),
+                Some(kept) => kept.clone(),
+                None => new,
             }
         });
         Base { p, forcing, inputs }
@@ -583,7 +583,7 @@ impl WideDoc<'_> {
                     let last = kept.of_column.get(&q.column);
                     let base = Base::new(doc, &lanes, forcing, q.p, own_places, last);
                     if let Ok(inputs) = &base.inputs {
-                        kept.of_column.insert(q.column, Arc::clone(inputs));
+                        kept.of_column.insert(q.column, inputs.clone());
                     }
                     bases.push(base);
                     bases.len() - 1
