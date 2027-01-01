@@ -137,7 +137,7 @@ fn try_case(
     config: &Value,
     data: &DataOptions,
     op: &str,
-    on: bool,
+    on: Option<bool>,
     rounds: NodeRounds,
 ) -> Result<(Value, ForwardRun<f64>, usize), String> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -663,7 +663,15 @@ fn a_fault_of_an_invariant_observed_is_the_run_s_without_the_pass() {
                 m["models"]["Salt"]["variables"]["w"] =
                     json!({"type": "parameter", "shape": ["cell"], "default": w});
                 let data = DataOptions::default();
-                try_case(&format!("fault_{name}"), &m, &rc, &data, "salt", on, rounds)
+                try_case(
+                    &format!("fault_{name}"),
+                    &m,
+                    &rc,
+                    &data,
+                    "salt",
+                    Some(on),
+                    rounds,
+                )
             };
             assert_eq!(
                 run([1.0; 3], true).unwrap().0["invariant"],
