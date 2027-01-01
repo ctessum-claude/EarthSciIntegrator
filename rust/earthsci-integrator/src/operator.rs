@@ -58,6 +58,8 @@ pub struct CellEntries {
     /// By cell (column-major position over the axes), the entries whose row
     /// lies there, in the operator's order.
     pub cells: std::collections::HashMap<usize, Vec<(usize, usize, usize)>>,
+    /// The lists of selections at several cells that have ended.
+    pub(crate) selected: std::sync::Arc<crate::algebraic::Spare<crate::planned::SelectedEntries>>,
 }
 
 /// What an operator's [`jac_over`](Operator::jac_over) keeps between calls

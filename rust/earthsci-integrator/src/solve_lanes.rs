@@ -3,7 +3,8 @@
 //! for share calls ([`run_lanes`]). What a method does with a result is its
 //! own code ([`LaneRun`]), the code that makes the solve of one lane.
 
-use crate::lanes::{emptied, shared_call_fault, CellLanes, LaneColumn, Request};
+use crate::algebraic::emptied;
+use crate::lanes::{shared_call_fault, CellLanes, LaneColumn, Request};
 use std::sync::Arc;
 
 /// A solve's evaluations of one of its documents: per cell of the solve, the
@@ -27,6 +28,9 @@ pub(crate) trait LaneRun {
     /// turn; `None` where the run never evaluates it.
     fn requests(&mut self, doc: usize) -> Option<LaneRequests>;
 
+    /// The lists [`run_lanes`] keeps in its first run, between its calls too.
+    fn lists(&mut self) -> &mut TurnLists;
+
     /// The document the run waits for; `None` when it has ended or failed.
     fn waits_for(&self) -> Option<usize>;
 
@@ -46,6 +50,26 @@ pub(crate) trait LaneRun {
     /// or recovers as it does without lanes; or only in the shared call,
     /// which is reported with the text given.
     fn fail(&mut self, shared: Option<String>);
+}
+
+/// The lists of the turns of [`run_lanes`], empty between its calls.
+#[derive(Default)]
+pub(crate) struct TurnLists {
+    /// The evaluations of a call: the run, by its place in the group, and
+    /// the cell.
+    posted: Vec<(usize, usize)>,
+    /// The runs that wait for the call.
+    waiting: Vec<usize>,
+    /// The memory of the list of `posted`'s requests: a borrow of one is an
+    /// address.
+    calls: Vec<usize>,
+}
+
+impl Clone for TurnLists {
+    /// Lists of its own: these hold nothing between the calls.
+    fn clone(&self) -> Self {
+        TurnLists::default()
+    }
 }
 
 /// The runs whose evaluations of one document share calls.
@@ -98,12 +122,15 @@ fn groups<R: LaneRun>(runs: &mut [&mut R], doc: usize) -> Vec<Group> {
 /// counts the solves that never stopped or have ended too, so that no width
 /// depends on the values.
 pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
+    let Some(first) = runs.first_mut() else {
+        return;
+    };
+    let TurnLists {
+        mut posted,
+        mut waiting,
+        calls: mut spare,
+    } = std::mem::take(first.lists());
     let mut docs: Vec<Vec<Group>> = (0..R::DOCUMENTS).map(|doc| groups(runs, doc)).collect();
-    // The evaluations of a call: the run, by its place in the group, and
-    // the cell.
-    let mut posted: Vec<(usize, usize)> = Vec::new();
-    let mut waiting: Vec<usize> = Vec::new();
-    let mut memory: Vec<usize> = Vec::new();
     loop {
         let mut ended = true;
         for (doc, groups) in docs.iter_mut().enumerate() {
@@ -121,7 +148,7 @@ pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
                 }
                 ended = false;
                 crate::profile::round(waiting.len());
-                let mut calls: Vec<&Request> = emptied(memory);
+                let mut calls: Vec<&Request> = emptied(spare);
                 calls.extend(posted.iter().map(|&(n, c)| &g.requests[n][c]));
                 if let (Some(width), Some(&first)) = (batch, calls.first()) {
                     debug_assert!(posted.len() <= width);
@@ -135,7 +162,7 @@ pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
                         Err(f) => run.fail((!f.alone).then(|| shared_call_fault(R::WHAT, &f.text))),
                     }
                 });
-                memory = emptied(calls);
+                spare = emptied(calls);
                 for &j in &waiting {
                     // One that has failed waits for nothing.
                     if runs[j].waits_for() == Some(doc) {
@@ -145,7 +172,14 @@ pub(crate) fn run_lanes<R: LaneRun>(runs: &mut [&mut R], batch: Option<usize>) {
             }
         }
         if ended {
-            return;
+            break;
         }
     }
+    posted.clear();
+    waiting.clear();
+    *runs[0].lists() = TurnLists {
+        posted,
+        waiting,
+        calls: spare,
+    };
 }

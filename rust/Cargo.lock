@@ -706,7 +706,7 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 [[package]]
 name = "earthsci-ast"
 version = "0.23.2"
-source = "git+https://github.com/EarthSciML/EarthSciAST.git?rev=1f6db6d7d063705f7e35f8032e303e3b82000edc#1f6db6d7d063705f7e35f8032e303e3b82000edc"
+source = "git+https://github.com/EarthSciML/EarthSciAST.git?rev=4958102d1abf9188bf1e3a4e76ae11a1c68736b9#4958102d1abf9188bf1e3a4e76ae11a1c68736b9"
 dependencies = [
  "diffsol",
  "earthsciio",
@@ -752,7 +752,6 @@ dependencies = [
  "earthsci-integrator-planner",
  "earthsci-integrator-solvers",
  "earthsciio",
- "lru 0.19.2",
  "ndarray",
  "rmp-serde",
  "serde",

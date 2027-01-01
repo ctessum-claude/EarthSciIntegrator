@@ -17,6 +17,7 @@
 //! operators' writes ([`crate::leaf::Bound`]). Parameters are the flattened model's scalar
 //! parameters in code-point order of their names, at their defaults.
 
+use crate::algebraic::{emptied, Lent, Spare};
 use crate::config::{increment_element, increment_range, Node, RunConfig};
 use crate::forcing::{
     plan_forcing, AverageScope, CarryScope, DataOptions, ForcingTimeline, HeldValues, ModelData,
@@ -45,7 +46,6 @@ use earthsci_integrator_solvers::linalg::{
 };
 use earthsci_integrator_solvers::static_block::StaticBlockPattern;
 use earthsci_integrator_solvers::tableau::{tableau, Family};
-use lru::LruCache;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -772,64 +772,58 @@ pub mod field_work {
     }
 }
 
-/// The buffers in use of some arrays, by the array's place: columns taken
-/// together that have equal values of an array have one buffer of it, as the
-/// lanes of a call must ([`ForcingSet::replace`]).
-#[derive(Default)]
-struct SharedBuffers(Mutex<Vec<ArrayBuffers>>);
+/// The buffers of some arrays' values, by the range of the vector they come
+/// from: in use while a forcing set or a scope holds them, and filled again
+/// for other values after that. So there are as many of a range as were ever
+/// in use at once.
+#[derive(Debug, Default)]
+pub(crate) struct SharedBuffers(Mutex<Vec<RangeBuffers>>);
 
-#[derive(Default)]
-struct ArrayBuffers {
-    by_hash: HashMap<u64, Vec<std::sync::Weak<[f64]>>>,
-    sweep_at: usize,
-}
+/// A range and every buffer made for it.
+type RangeBuffers = (Range<usize>, Vec<Arc<[f64]>>);
 
 impl SharedBuffers {
-    /// The buffer in use of array `k` with the bits of `values`, else
-    /// `values`, which is in use from here on.
-    fn shared(&self, k: usize, values: Arc<[f64]>) -> Arc<[f64]> {
-        use std::hash::Hasher;
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        for x in &*values {
-            hash.write_u64(x.to_bits());
-        }
-        let mut arrays = self.0.lock().expect("shared buffers");
-        if arrays.len() <= k {
-            arrays.resize_with(k + 1, ArrayBuffers::default);
-        }
-        let ArrayBuffers { by_hash, sweep_at } = &mut arrays[k];
-        // Sweep dead keys only after enough insertions to pay for a scan.
-        if by_hash.len() >= *sweep_at {
-            by_hash.retain(|_, bucket| bucket.iter().any(|b| b.strong_count() > 0));
-            *sweep_at = 2 * by_hash.len().max(1);
-            by_hash.shrink_to(*sweep_at);
-        }
-        let used = by_hash.entry(hash.finish()).or_default();
-        used.retain(|b| b.strong_count() > 0);
-        let equal = |b: &Arc<[f64]>| {
+    /// A buffer with the values `values` of the range `r`. With `equal`, one
+    /// that has their bits already, where there is one: columns taken together
+    /// that have equal values of an array have one buffer of it, as the lanes
+    /// of a call must ([`ForcingSet::replace`]).
+    fn filled(&self, r: Range<usize>, values: &[f64], equal: bool) -> Arc<[f64]> {
+        let mut ranges = self.0.lock().expect("shared buffers");
+        let k = ranges.iter().position(|(q, _)| *q == r);
+        let k = k.unwrap_or_else(|| {
+            ranges.push((r, Vec::new()));
+            ranges.len() - 1
+        });
+        let of = &mut ranges[k].1;
+        let same = |b: &&Arc<[f64]>| {
             b.len() == values.len()
-                && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
+                && (b.iter().zip(values)).all(|(x, y)| x.to_bits() == y.to_bits())
         };
-        // One column open shares with none.
-        let several = columns_open() > 1;
-        let mut live = used.iter().filter_map(std::sync::Weak::upgrade);
-        if let Some(b) = several.then(|| live.find(equal)).flatten() {
-            return b;
+        if let Some(b) = equal.then(|| of.iter().find(same)).flatten() {
+            return Arc::clone(b);
         }
-        used.push(Arc::downgrade(&values));
-        values
+        let free = of.iter_mut().position(|b| Arc::get_mut(b).is_some());
+        let Some(at) = free else {
+            of.push(Arc::from(values));
+            return Arc::clone(&of[of.len() - 1]);
+        };
+        let to = Arc::get_mut(&mut of[at]).expect("no one else holds it");
+        to.copy_from_slice(values);
+        Arc::clone(&of[at])
     }
 }
 
 /// A document's scheduled array parameters, with a reusable forcing set.
 pub(crate) struct ArrayInputs {
     slots: Vec<(usize, Range<usize>)>,
-    /// The buffers of `slots`, by their order.
-    buffers: SharedBuffers,
-    cache: Mutex<Option<CachedArraySet>>,
+    cache: Mutex<ArraySets>,
+    /// Lists of slots and their buffers, for the next set filled.
+    lists: Arc<Spare<SlotBuffers>>,
     /// The kept observeds' values, when the document reads some from the
-    /// kept document (spec/plan.md §6.12, D250).
+    /// kept document (spec/plan.md §6.12, D250), and the slots that take
+    /// them, each with the observed's place among the kept.
     kept: Option<Arc<Kept>>,
+    kept_slots: Vec<(usize, usize)>,
     /// The versions of the plan's array parameters, whose epoch a forcing
     /// set kept for a parameter scope was built at (D260).
     versions: crate::forcing::ArrayVersions,
@@ -839,16 +833,87 @@ pub(crate) struct ArrayInputs {
     id: u64,
 }
 
-struct CachedArraySet {
-    base_epoch: u64,
-    set: ForcingSet,
-    /// The scope's original field values, in slot order. A Float32 slot's
-    /// forcing buffer can differ from the values in `p`.
-    fields: Option<Vec<Arc<[f64]>>>,
+/// The slots of a forcing set that a document's inputs fill, and their
+/// buffers: the kept observeds', then the array parameters'.
+#[derive(Default)]
+struct SlotBuffers(Vec<(usize, Arc<[f64]>)>);
+
+impl crate::algebraic::Refilled for SlotBuffers {
+    fn let_go(&mut self) {
+        self.0.clear();
+    }
 }
 
-/// Array inputs, scope, base forcing and array epoch.
-type ScopedSets = LruCache<(u64, u64, u64, u64), ForcingSet>;
+impl std::ops::Deref for SlotBuffers {
+    type Target = Vec<(usize, Arc<[f64]>)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SlotBuffers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// A document's forcing sets.
+#[derive(Default)]
+struct ArraySets {
+    /// The one filled last.
+    last: Option<CachedArraySet>,
+    /// Every one made, with its base forcing's epoch: one that nobody else
+    /// holds is filled again for other values.
+    made: Vec<(u64, ForcingSet)>,
+}
+
+impl ArraySets {
+    /// `base` with the buffers `bufs` in their slots.
+    fn filled(&mut self, base: &ForcingSet, bufs: &SlotBuffers) -> Result<ForcingSet, String> {
+        for (epoch, set) in &mut self.made {
+            if *epoch != base.epoch() {
+                continue;
+            }
+            match set.refill(bufs.iter().cloned()) {
+                Ok(()) => return Ok(set.clone()),
+                Err(earthsci_ast::RhsError::ForcingShared) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        // A set of a base forcing that is over holds its data: beyond the last
+        // few, which a step at a boundary goes back to, let it go.
+        let idle =
+            |(epoch, set): &mut (u64, ForcingSet)| *epoch != base.epoch() && set.refill([]).is_ok();
+        let all = self.made.iter_mut().filter_map(|s| idle(s).then_some(()));
+        let mut over = all.count().saturating_sub(SCOPED_SETS);
+        self.made.retain_mut(|s| {
+            let go = over > 0 && idle(s);
+            over -= usize::from(go);
+            !go
+        });
+        let set = (base.replace_slots(bufs.iter().cloned())).map_err(|e| e.to_string())?;
+        self.made.push((base.epoch(), set.clone()));
+        Ok(set)
+    }
+}
+
+struct CachedArraySet {
+    base_epoch: u64,
+    /// The kept observeds' generation; 0 for a document that reads none.
+    generation: u64,
+    set: ForcingSet,
+    /// The values its slots were given. A Float32 slot's forcing buffer can
+    /// differ from them.
+    bufs: Lent<SlotBuffers>,
+}
+
+/// The forcing sets one array inputs last took under the live scopes, by the
+/// scope's index: at most [`SCOPED_SETS`] each, the last one taken last.
+type ScopedSets = Vec<Vec<ScopedSet>>;
+
+/// A forcing set taken under a scope: the array inputs', the scope's and the
+/// base forcing's id and the array epoch, and the set.
+type ScopedSet = ((u64, u64, u64, u64), ForcingSet);
 
 /// The parameter scopes live on a thread: each parameter vector's address,
 /// length and id. And the forcing sets each array inputs last took under
@@ -864,9 +929,12 @@ struct ParamScopes {
     previous: Vec<(Option<usize>, Option<usize>, usize)>,
     columns: usize,
     bound: HashMap<(usize, usize), BoundParams>,
-    sets: Vec<Option<ScopedSets>>,
-    /// Idle binding buffers for scopes without array parameters, by scope id.
+    sets: Vec<ScopedSets>,
+    /// Idle binding buffers for scopes without array parameters, by scope id;
+    /// 0 for those of scopes that ended.
     copies: Vec<(u64, Vec<f64>)>,
+    /// Empty lists of ended [`BoundParams`], for the next.
+    spare_restores: Vec<Vec<(usize, f64)>>,
 }
 
 /// How many forcing sets a thread, and a scope, keeps per array inputs: a
@@ -943,12 +1011,19 @@ struct LiveParams {
     /// The columns its macro step takes together.
     columns: usize,
     /// What the scope holds for every thread it is entered on.
-    shared: Option<Arc<ScopeShared>>,
+    shared: SharedScope,
     #[cfg(debug_assertions)]
     origin: Arc<std::sync::atomic::AtomicBool>,
 }
 
-type BindingBuffers = Mutex<Vec<Vec<f64>>>;
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
+struct BindingBuffers {
+    /// Those with the original values of the scope's vector.
+    filled: Vec<Vec<f64>>,
+    /// Those of scopes before it.
+    stale: Vec<Vec<f64>>,
+}
 
 /// What a parameter scope holds for every thread it is entered on, its
 /// copies by [`ParamContext`] included. While the scope lives its vector
@@ -959,24 +1034,68 @@ type BindingBuffers = Mutex<Vec<Vec<f64>>>;
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug))]
 struct ScopeShared {
-    /// Contiguous parameter buffers for binding step sizes, when the scope
-    /// was entered with them. Each idle buffer holds the original values
-    /// of the scope's vector.
-    buffers: Option<BindingBuffers>,
+    /// Whether the scope's threads share the buffers for binding step sizes.
+    binds: bool,
+    /// The idle ones of these buffers.
+    buffers: Mutex<BindingBuffers>,
     /// The vector's values and array parameter ranges, held once.
     held: Arc<HeldParams>,
     /// The forcing sets built in the scope, by the array inputs' id: the
     /// base forcing's id, the array parameters' epoch and the set, the
-    /// most recent last, at most [`SCOPED_SETS`].
-    sets: Mutex<HashMap<u64, Vec<KeptSet>>>,
+    /// most recent last, at most [`SCOPED_SETS`] per array inputs.
+    sets: Mutex<Vec<KeptSet>>,
+}
+
+thread_local! {
+    /// What scopes held that ended on this thread, for those after them: as
+    /// many as were ever live at once.
+    static ENDED_SCOPES: RefCell<Vec<Arc<ScopeShared>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A scope's [`ScopeShared`]. The last holder gives its memory to a later
+/// scope, without the values in it.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
+struct SharedScope {
+    /// `None` only while it is dropped.
+    of: Option<Arc<ScopeShared>>,
+}
+
+impl SharedScope {
+    /// For a scope whose threads share its binding buffers, where it `binds`.
+    fn new(binds: bool) -> Self {
+        let mut of = (ENDED_SCOPES.with(|e| e.borrow_mut().pop())).unwrap_or_default();
+        Arc::get_mut(&mut of).expect("no scope's").binds = binds;
+        SharedScope { of: Some(of) }
+    }
+}
+
+impl std::ops::Deref for SharedScope {
+    type Target = ScopeShared;
+    fn deref(&self) -> &ScopeShared {
+        self.of.as_ref().expect("held until it is dropped")
+    }
+}
+
+impl Drop for SharedScope {
+    fn drop(&mut self) {
+        let Some(mut of) = self.of.take() else {
+            return;
+        };
+        if let Some(scope) = Arc::get_mut(&mut of) {
+            scope.let_go();
+            // The thread can be ending.
+            let _ = ENDED_SCOPES.try_with(|e| e.borrow_mut().push(of));
+        }
+    }
 }
 
 /// A range of a scope's vector and its values.
 type ScopeField = (Range<usize>, Arc<[f64]>);
 
-/// A forcing set kept in a scope: the base forcing's id, the array
-/// parameters' epoch and the set.
-type KeptSet = (u64, u64, ForcingSet);
+/// A forcing set kept in a scope: the array inputs', the base forcing's id,
+/// the array parameters' epoch and the set.
+type KeptSet = ((u64, u64, u64), ForcingSet);
 
 /// A parameter vector held once for every reader of a scope and for an
 /// adjoint's tape (spec/adjoint.md §6.3, D279): its values, copied out of
@@ -1013,13 +1132,14 @@ impl HeldParams {
 
     /// The values of the range `r` of the vector, of which `p` is the
     /// vector or a bound copy that agrees with it on `r`.
-    fn field(&self, p: &[f64], r: &Range<usize>) -> Arc<[f64]> {
+    fn field(&self, p: &[f64], r: &Range<usize>, buffers: &SharedBuffers) -> Arc<[f64]> {
         let mut fields = self.fields.lock().expect("scope fields");
         if let Some((_, values)) = fields.iter().find(|(q, _)| q == r) {
             return Arc::clone(values);
         }
         field_work::count(&field_work::FIELD_COPIES);
-        let values: Arc<[f64]> = Arc::from(&p[r.clone()]);
+        // One column open shares with none.
+        let values = buffers.filled(r.clone(), &p[r.clone()], columns_open() > 1);
         fields.push((r.clone(), Arc::clone(&values)));
         values
     }
@@ -1146,12 +1266,24 @@ impl Drop for StepParamsRelease {
 }
 
 impl ScopeShared {
+    /// Lets go of the scope's values. An adjoint's tape can hold the vector.
+    fn let_go(&mut self) {
+        match Arc::get_mut(&mut self.held) {
+            Some(held) => {
+                held.values.take();
+                held.fields.get_mut().expect("scope fields").clear();
+            }
+            None => self.held = Arc::default(),
+        }
+        self.sets.get_mut().expect("scope forcing sets").clear();
+        let buffers = self.buffers.get_mut().expect("parameter buffers");
+        buffers.stale.append(&mut buffers.filled);
+    }
+
     fn set(&self, inputs: u64, forcing: u64, arrays: u64) -> Option<ForcingSet> {
         let sets = self.sets.lock().expect("scope forcing sets");
-        sets.get(&inputs)?
-            .iter()
-            .find(|e| (e.0, e.1) == (forcing, arrays))
-            .map(|e| e.2.clone())
+        let kept = sets.iter().find(|(k, _)| *k == (inputs, forcing, arrays));
+        kept.map(|(_, set)| set.clone())
     }
 
     /// Fills a set once for the key, after the caller has resolved its base
@@ -1164,15 +1296,17 @@ impl ScopeShared {
         fill: impl FnOnce() -> Result<ForcingSet, String>,
     ) -> Result<ForcingSet, String> {
         let mut sets = self.sets.lock().expect("scope forcing sets");
-        let kept = sets.entry(inputs).or_default();
-        if let Some(e) = kept.iter().find(|e| (e.0, e.1) == (forcing, arrays)) {
-            return Ok(e.2.clone());
+        let key = (inputs, forcing, arrays);
+        if let Some((_, set)) = sets.iter().find(|(k, _)| *k == key) {
+            return Ok(set.clone());
         }
         let set = fill()?;
-        if kept.len() == SCOPED_SETS {
-            kept.remove(0);
+        let of_inputs = |(k, _): &KeptSet| k.0 == inputs;
+        if sets.iter().filter(|s| of_inputs(s)).count() == SCOPED_SETS {
+            let oldest = sets.iter().position(of_inputs).expect("counted");
+            sets.remove(oldest);
         }
-        kept.push((forcing, arrays, set.clone()));
+        sets.push((key, set.clone()));
         Ok(set)
     }
 }
@@ -1197,7 +1331,7 @@ pub(crate) struct ParamContext(Vec<LiveParams>);
 pub(crate) struct ParamCache<'p> {
     p: &'p [f64],
     columns: usize,
-    shared: Arc<ScopeShared>,
+    shared: SharedScope,
 }
 
 impl<'p> ParamCache<'p> {
@@ -1207,15 +1341,12 @@ impl<'p> ParamCache<'p> {
         Self {
             p,
             columns,
-            shared: Arc::new(ScopeShared {
-                buffers: arrays.then(BindingBuffers::default),
-                ..Default::default()
-            }),
+            shared: SharedScope::new(arrays),
         }
     }
 
     pub(crate) fn enter(&self) -> ParamScope<'p> {
-        ParamScope::activate(self.p, self.columns, Arc::clone(&self.shared))
+        ParamScope::activate(self.p, self.columns, self.shared.clone())
     }
 }
 
@@ -1223,20 +1354,16 @@ impl<'p> ParamScope<'p> {
     /// The scope of the parameters `p`, with thread-local binding buffers.
     #[cfg(test)]
     pub(crate) fn enter(p: &'p [f64]) -> ParamScope<'p> {
-        Self::activate(p, 1, Arc::default())
+        Self::activate(p, 1, SharedScope::new(false))
     }
 
     /// The scope of a held vector's values, for a reverse pass over steps
     /// recorded at it: its fields are those the forward steps read.
     pub(crate) fn enter_held(held: &'p Arc<HeldParams>) -> ParamScope<'p> {
-        Self::activate(
-            held.as_slice(),
-            1,
-            Arc::new(ScopeShared {
-                held: Arc::clone(held),
-                ..Default::default()
-            }),
-        )
+        let mut shared = SharedScope::new(false);
+        let scope = shared.of.as_mut().and_then(Arc::get_mut);
+        scope.expect("a new scope's").held = Arc::clone(held);
+        Self::activate(held.as_slice(), 1, shared)
     }
 
     /// The vector `p` held for a tape: its scope's, copied out of it once,
@@ -1244,7 +1371,7 @@ impl<'p> ParamScope<'p> {
     pub(crate) fn held(p: &[f64]) -> Arc<HeldParams> {
         let held = PARAMS.with(|c| {
             let c = c.borrow();
-            Some(Arc::clone(&live_params(&c, p)?.shared.as_ref()?.held))
+            Some(Arc::clone(&live_params(&c, p)?.shared.held))
         });
         match held {
             Some(held) => {
@@ -1265,7 +1392,7 @@ impl<'p> ParamScope<'p> {
         ParamCache::new(p, arrays, 1).enter()
     }
 
-    fn activate(p: &'p [f64], columns: usize, shared: Arc<ScopeShared>) -> ParamScope<'p> {
+    fn activate(p: &'p [f64], columns: usize, shared: SharedScope) -> ParamScope<'p> {
         Self::enter_all([(p, columns, shared)])
     }
 
@@ -1276,7 +1403,7 @@ impl<'p> ParamScope<'p> {
         Self::enter_all(columns.map(|c| (c.p, c.columns, c.shared.clone())))
     }
 
-    fn enter_all(columns: impl IntoIterator<Item = (&'p [f64], usize, Arc<ScopeShared>)>) -> Self {
+    fn enter_all(columns: impl IntoIterator<Item = (&'p [f64], usize, SharedScope)>) -> Self {
         #[cfg(debug_assertions)]
         let origin = Arc::new(std::sync::atomic::AtomicBool::new(true));
         ParamScope::push(
@@ -1286,7 +1413,7 @@ impl<'p> ParamScope<'p> {
                     at: (p.as_ptr() as usize, p.len()),
                     id: NEXT_PARAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     columns,
-                    shared: Some(shared),
+                    shared,
                     #[cfg(debug_assertions)]
                     origin: Arc::clone(&origin),
                 })
@@ -1370,15 +1497,19 @@ impl Drop for ParamScope<'_> {
                 c.push(entry);
             }
             let ParamScopes {
-                live,
                 copies,
                 by_id,
                 sets,
                 ..
             } = &mut *c;
-            copies.retain(|(id, _)| by_id.contains_key(id));
-            if live.is_empty() {
-                sets.clear();
+            for (id, _) in copies {
+                if !by_id.contains_key(id) {
+                    *id = 0;
+                }
+            }
+            // The scopes' sets end with them. Those after have new indices.
+            for of in sets.iter_mut().flat_map(|s| s.iter_mut().skip(start)) {
+                of.clear();
             }
         });
     }
@@ -1407,7 +1538,7 @@ struct BoundParams {
 /// calling thread, while array scopes also share them with fresh workers.
 enum BindingPool {
     Local(u64),
-    Shared(Arc<ScopeShared>),
+    Shared(SharedScope),
 }
 
 /// A contiguous buffer for operators that take a parameter slice. Within
@@ -1433,41 +1564,46 @@ impl BoundParamBuffer {
         let (values, pool) = PARAMS.with(|c| {
             let mut c = c.borrow_mut();
             let scope = live_params(&c, p).map(|live| {
-                let pool = match &live.shared {
-                    Some(shared) if shared.buffers.is_some() => {
-                        BindingPool::Shared(Arc::clone(shared))
-                    }
-                    _ => BindingPool::Local(live.id),
+                let pool = match live.shared.binds {
+                    true => BindingPool::Shared(live.shared.clone()),
+                    false => BindingPool::Local(live.id),
                 };
                 (live.id, pool)
             });
+            // An idle buffer, and whether it holds the values of `p`.
             let idle = match &scope {
-                Some((_, BindingPool::Shared(shared))) => shared
-                    .buffers
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .expect("parameter buffers")
-                    .pop(),
-                Some((id, BindingPool::Local(_))) => c
-                    .copies
-                    .iter()
-                    .position(|(source, _)| source == id)
-                    .map(|i| c.copies.swap_remove(i).1),
+                Some((_, BindingPool::Shared(shared))) => {
+                    let mut idle = shared.buffers.lock().expect("parameter buffers");
+                    let filled = idle.filled.pop().map(|b| (b, true));
+                    filled.or_else(|| Some((idle.stale.pop()?, false)))
+                }
+                Some((id, BindingPool::Local(_))) => {
+                    let of = |id| c.copies.iter().position(|(source, _)| *source == id);
+                    let at = (of(*id).map(|i| (i, true))).or_else(|| Some((of(0)?, false)));
+                    at.map(|(i, filled)| (c.copies.swap_remove(i).1, filled))
+                }
                 None => None,
             };
-            let values = idle.unwrap_or_else(|| {
-                crate::profile::domain_copy("a scope's parameters, for its bound leaves", p.len());
-                field_work::count(&field_work::PARAMETER_VECTORS);
-                p.to_vec()
-            });
+            let values = match idle {
+                Some((values, true)) => values,
+                other => {
+                    let mut values = other.map(|(b, _)| b).unwrap_or_default();
+                    crate::profile::domain_copy(
+                        "a scope's parameters, for its bound leaves",
+                        p.len(),
+                    );
+                    field_work::count(&field_work::PARAMETER_VECTORS);
+                    values.clear();
+                    values.extend_from_slice(p);
+                    values
+                }
+            };
             let pool = scope.map(|(source, pool)| {
+                let mut restore = c.spare_restores.pop().unwrap_or_default();
+                restore.extend(bound.map(|i| (i, p[i])));
                 c.bound.insert(
                     (values.as_ptr() as usize, values.len()),
-                    BoundParams {
-                        source,
-                        restore: bound.map(|i| (i, p[i])).collect(),
-                    },
+                    BoundParams { source, restore },
                 );
                 pool
             });
@@ -1498,42 +1634,52 @@ impl Drop for BoundParamBuffer {
         let at = (self.values.as_ptr() as usize, self.values.len());
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
-            let bound = c.bound.remove(&at).expect("bound parameters");
-            for (i, x) in bound.restore {
+            let mut bound = c.bound.remove(&at).expect("bound parameters");
+            for (i, x) in bound.restore.drain(..) {
                 self.values[i] = x;
             }
+            c.spare_restores.push(bound.restore);
             let values = std::mem::take(&mut self.values);
             match pool {
-                BindingPool::Shared(pool) => pool
-                    .buffers
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .expect("parameter buffers")
-                    .push(values),
-                BindingPool::Local(id) if c.by_id.contains_key(id) => {
-                    c.copies.push((*id, values));
+                BindingPool::Shared(pool) => {
+                    let mut idle = pool.buffers.lock().expect("parameter buffers");
+                    idle.filled.push(values);
                 }
-                BindingPool::Local(_) => {}
+                BindingPool::Local(id) => {
+                    let live = c.by_id.contains_key(id);
+                    c.copies.push((if live { *id } else { 0 }, values));
+                }
             }
         });
     }
 }
-
-/// One shared buffer per kept observed.
-type KeptBuffers = Vec<Arc<[f64]>>;
 
 struct KeptValues {
     // Reuse the lookup key on hits. Its prefix holds the watched array
     // versions at epoch, followed by the watched parameter bits.
     epoch: Option<u64>,
     key: Vec<u64>,
-    entries: LruCache<Vec<u64>, KeptGeneration>,
+    /// The values of the last keys, the last one used last.
+    entries: Vec<KeptEntry>,
 }
 
-/// A generation of the kept values and the values (one buffer per kept
-/// observed).
-type KeptGeneration = (u64, KeptBuffers);
+/// A generation of the kept values: the key they were evaluated for and one
+/// buffer per kept observed.
+#[derive(Default)]
+struct KeptEntry {
+    key: Vec<u64>,
+    generation: u64,
+    values: Vec<Arc<[f64]>>,
+}
+
+impl KeptValues {
+    /// The values of `key`, when they are among the last, as the last used.
+    fn hit(&mut self) -> Option<&KeptEntry> {
+        let at = self.entries.iter().rposition(|e| e.key == self.key)?;
+        self.entries[at..].rotate_left(1);
+        self.entries.last()
+    }
+}
 
 /// The kept document of a plan (spec/plan.md §6.12, D250) and its values:
 /// one buffer per kept observed, which every document that reads it takes
@@ -1579,8 +1725,6 @@ pub(crate) struct Kept {
     /// Its lowering for the whole-step XLA backend, once built.
     #[cfg(feature = "xla")]
     lowered: std::sync::OnceLock<Arc<crate::xla_step::OpLowering>>,
-    /// The last few base forcings with the kept buffers added.
-    cache: Mutex<LruCache<(u64, u64), Arc<Forcing>>>,
 }
 
 impl std::fmt::Debug for Kept {
@@ -1661,14 +1805,13 @@ impl Kept {
             values: Mutex::new(KeptValues {
                 epoch: None,
                 key: Vec::new(),
-                entries: LruCache::unbounded(),
+                entries: Vec::new(),
             }),
             buffers: SharedBuffers::default(),
             generation: std::sync::atomic::AtomicU64::new(0),
             evaluations: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "xla")]
             lowered: std::sync::OnceLock::new(),
-            cache: Mutex::new(LruCache::unbounded()),
         })
     }
 
@@ -1682,36 +1825,43 @@ impl Kept {
         self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The kept values at the parameters `p` (the plan's order), with their
+    /// Adds the kept values at the parameters `p` (the plan's order) to
+    /// `bufs`, for the `slots` (slot, kept observed), and gives their
     /// generation: evaluated again only when a parameter they read changed,
     /// which the bits of its scalars, the indices of `p` its array slots
     /// take, and the versions of its run-time array parameters detect.
-    fn values(&self, p: &[f64]) -> Result<KeptGeneration, String> {
+    fn values(
+        &self,
+        p: &[f64],
+        slots: &[(usize, usize)],
+        bufs: &mut SlotBuffers,
+    ) -> Result<u64, String> {
+        let mut take = |e: &KeptEntry| {
+            bufs.extend((slots.iter()).map(|&(slot, k)| (slot, Arc::clone(&e.values[k]))));
+            e.generation
+        };
         let mut cache = self.values.lock().expect("kept values");
-        let KeptValues {
-            epoch,
-            key,
-            entries,
-        } = &mut *cache;
+        let KeptValues { epoch, key, .. } = &mut *cache;
         key.resize(self.arrays.len(), 0);
         key.extend(self.watch.iter().map(|&k| p[k].to_bits()));
         if self.arrays.is_empty() || *epoch == Some(self.versions.epoch()) {
-            if let Some(hit) = entries.get(key) {
-                return Ok(hit.clone());
+            if let Some(hit) = cache.hit() {
+                return Ok(take(hit));
             }
         }
         // Hold the versions stable through forcing_set on a miss. An
         // unrelated array update can leave the watched versions unchanged.
         let snapshot = (!self.arrays.is_empty()).then(|| self.versions.lock());
         if let Some(versions) = &snapshot {
+            let KeptValues { epoch, key, .. } = &mut *cache;
             let current = self.versions.epoch();
             if *epoch != Some(current) {
                 *epoch = Some(current);
                 for (v, name) in key.iter_mut().zip(&self.arrays) {
                     *v = versions.get(name).map_or(0, |v| v.0);
                 }
-                if let Some(hit) = entries.get(key) {
-                    return Ok(hit.clone());
+                if let Some(hit) = cache.hit() {
+                    return Ok(take(hit));
                 }
             }
         }
@@ -1724,49 +1874,33 @@ impl Kept {
             ParamSource::P(k) => p[k],
             ParamSource::Fixed(x) => x,
         };
-        let values: KeptBuffers = crate::profile::cached_document("kept", || {
+        // The oldest values make room, in their lists, when there are enough.
+        let KeptValues { key, entries, .. } = &mut *cache;
+        let full = entries.len() >= 4 * columns_open();
+        let mut entry = match full {
+            true => entries.remove(0),
+            false => KeptEntry::default(),
+        };
+        entry.values.clear();
+        entry.key.clone_from(key);
+        // One column open shares with none.
+        let equal = columns_open() > 1;
+        crate::profile::cached_document("kept", || {
             eval_state(&self.prog, &self.u, pv, self.t, &fs, &[], |du| {
-                self.blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &(off, len))| {
-                        (self.buffers).shared(k, Arc::from(&du[off..off + len]))
-                    })
-                    .collect()
+                let blocks = self.blocks.iter().map(|&(off, len)| off..off + len);
+                let bufs = blocks.map(|r| self.buffers.filled(r.clone(), &du[r], equal));
+                entry.values.extend(bufs);
             })
         })?;
         self.evaluations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let generation = self
+        entry.generation = self
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        if entries.len() >= 4 * columns_open() {
-            entries.pop_lru();
-        }
-        entries.put(key.clone(), (generation, values.clone()));
-        Ok((generation, values))
-    }
-
-    /// `base` with the kept observeds' buffers at the parameters `p` (the
-    /// plan's order) added.
-    fn extend(&self, base: &Forcing, p: &[f64]) -> Result<Arc<Forcing>, String> {
-        let (generation, values) = self.values(p)?;
-        let mut cache = self.cache.lock().expect("kept forcing");
-        let key = (base.id(), generation);
-        if let Some(f) = cache.get(&key) {
-            return Ok(f.clone());
-        }
-        let mut bufs = base.bufs().clone();
-        for (n, v) in self.names.iter().zip(values) {
-            bufs.insert(n.clone(), v);
-        }
-        let f = Arc::new(Forcing::new(bufs));
-        if cache.len() >= 8 * columns_open() {
-            cache.pop_lru();
-        }
-        cache.put(key, f.clone());
-        Ok(f)
+        let generation = take(&entry);
+        entries.push(entry);
+        Ok(generation)
     }
 }
 
@@ -2070,9 +2204,10 @@ fn enter_invariant_docs<T: Scalar>(
     Ok(any.then(|| InvariantScope(Arc::new(entries)).enter()))
 }
 
-/// A scoped leaf's array parameters are fixed across all its units and stages.
+/// A scoped leaf's array parameters are fixed across all its units and stages:
+/// its sets by their base forcing's epoch and the kept observeds' generation.
 #[derive(Clone, Default)]
-pub(crate) struct ScopedArrayInputs(Arc<Mutex<HashMap<u64, ForcingSet>>>);
+pub(crate) struct ScopedArrayInputs(Arc<Mutex<HashMap<(u64, u64), ForcingSet>>>);
 
 thread_local! {
     static SCOPED_ARRAY_INPUTS: RefCell<Option<ScopedArrayInputs>> = const { RefCell::new(None) };
@@ -2249,14 +2384,19 @@ impl ArrayInputs {
                 Some((i, increment_range(params, &slot.name, slot.len())?))
             })
             .collect();
-        let kept = kept
-            .filter(|k| prog.forcing_slots().iter().any(|s| k.has(&s.name)))
-            .cloned();
+        let kept_slots: Vec<(usize, usize)> = kept
+            .iter()
+            .flat_map(|k| {
+                let slots = prog.forcing_slots().iter().enumerate();
+                slots.filter_map(|(i, s)| Some((i, k.names.iter().position(|n| *n == s.name)?)))
+            })
+            .collect();
         Self {
             slots,
-            buffers: SharedBuffers::default(),
-            cache: Mutex::new(None),
-            kept,
+            cache: Mutex::default(),
+            lists: Arc::default(),
+            kept: kept.filter(|_| !kept_slots.is_empty()).cloned(),
+            kept_slots,
             reader: versions.next_reader(),
             versions,
             id: NEXT_INPUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2280,8 +2420,13 @@ impl ArrayInputs {
     /// buffer `p` was copied from, when the entries bound are none that
     /// the document's array parameters or kept observeds read.
     fn scope_of<'c>(&self, c: &'c ParamScopes, p: &[f64]) -> Option<&'c LiveParams> {
-        if let Some(live) = live_params(c, p) {
-            return Some(live);
+        self.scope_index(c, p).map(|i| &c.live[i])
+    }
+
+    /// The index of [`Self::scope_of`] among the live scopes.
+    fn scope_index(&self, c: &ParamScopes, p: &[f64]) -> Option<usize> {
+        if live_params(c, p).is_some() {
+            return c.by_address.get(&(p.as_ptr() as usize, p.len())).copied();
         }
         let at = (p.as_ptr() as usize, p.len());
         let bound = c.bound.get(&at)?;
@@ -2296,7 +2441,7 @@ impl ArrayInputs {
         if changed {
             return None;
         }
-        c.by_id.get(&bound.source).map(|&i| &c.live[i])
+        c.by_id.get(&bound.source).copied()
     }
 
     /// The forcing set: under a parameter scope of `p` the set built first
@@ -2314,7 +2459,7 @@ impl ArrayInputs {
         if !self.slots.is_empty() && SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().is_some()) {
             let shared = PARAMS.with(|c| {
                 self.scope_of(&c.borrow(), p)
-                    .and_then(|live| live.shared.clone())
+                    .map(|live| live.shared.clone())
             });
             return self.build(prog, forcing, p, shared.as_deref());
         }
@@ -2322,14 +2467,12 @@ impl ArrayInputs {
         let key = |params| (self.id, params, forcing.id(), arrays);
         let found = PARAMS.with(|c| {
             let c = c.borrow();
-            let live = self.scope_of(&c, p)?;
-            let hit = c
-                .sets
-                .get(self.reader)
-                .and_then(Option::as_ref)
-                .and_then(|kept| kept.peek(&key(live.id)).cloned());
+            let i = self.scope_index(&c, p)?;
+            let live = &c.live[i];
+            let taken = (c.sets.get(self.reader)).and_then(|of| of.get(i));
+            let hit = taken.and_then(|of| of.iter().rfind(|(k, _)| *k == key(live.id)));
             Some(match hit {
-                Some(set) => Err(set),
+                Some((_, set)) => Err(set.clone()),
                 None => Ok((live.id, live.shared.clone())),
             })
         });
@@ -2338,13 +2481,14 @@ impl ArrayInputs {
             Some(Ok(k)) => k,
             None => return self.build(prog, forcing, p, None),
         };
-        let set = match shared.as_deref().filter(|_| !self.slots.is_empty()) {
+        let set = match (!self.slots.is_empty()).then_some(&*shared) {
             Some(shared) => match shared.set(self.id, forcing.id(), arrays) {
                 Some(set) => set,
                 None => {
-                    let base = self.base(prog, forcing, p)?;
+                    let base = self.base(prog, forcing)?;
+                    let kept = self.kept_values(p)?;
                     shared.get_or_fill(self.id, forcing.id(), arrays, || {
-                        self.cached_fill(base, p, Some(shared))
+                        self.cached_fill(base, kept, p, Some(shared))
                     })?
                 }
             },
@@ -2352,27 +2496,39 @@ impl ArrayInputs {
         };
         PARAMS.with(|c| {
             let mut c = c.borrow_mut();
-            if c.live.is_empty() {
+            let Some(&i) = c.by_id.get(&params) else {
                 return;
-            }
+            };
             if c.sets.len() <= self.reader {
-                c.sets.resize_with(self.reader + 1, || None);
+                c.sets.resize_with(self.reader + 1, Vec::new);
             }
-            let sets = SCOPED_SETS * c.live.len().max(1);
-            let kept = c.sets[self.reader].get_or_insert_with(LruCache::unbounded);
-            if kept.len() >= sets {
-                kept.pop_lru();
+            let of = &mut c.sets[self.reader];
+            if of.len() <= i {
+                of.resize_with(i + 1, Vec::new);
             }
-            kept.put(key(params), set.clone());
+            if of[i].len() >= SCOPED_SETS {
+                of[i].remove(0);
+            }
+            of[i].push((key(params), set.clone()));
         });
         Ok(set)
     }
 
-    fn base(&self, prog: &Program, forcing: &Forcing, p: &[f64]) -> Result<ForcingSet, String> {
-        match &self.kept {
-            Some(k) => prog.forcing_set(&*k.extend(forcing, p)?),
-            None => prog.forcing_set(forcing),
-        }
+    /// The program's forcing set from the base forcing `forcing`. The kept
+    /// observeds' slots hold defaults there: [`Self::cached_fill`] sets them.
+    fn base(&self, prog: &Program, forcing: &Forcing) -> Result<ForcingSet, String> {
+        let later = |slot| self.kept_slots.iter().any(|&(k, _)| k == slot);
+        prog.forcing_set_but(forcing, later)
+    }
+
+    /// The kept observeds' slots and buffers at `p`, with their generation.
+    fn kept_values(&self, p: &[f64]) -> Result<(u64, Lent<SlotBuffers>), String> {
+        let mut bufs = Lent::of(Some(&self.lists));
+        let generation = match &self.kept {
+            Some(k) => k.values(p, &self.kept_slots, &mut bufs)?,
+            None => 0,
+        };
+        Ok((generation, bufs))
     }
 
     fn build(
@@ -2382,32 +2538,39 @@ impl ArrayInputs {
         p: &[f64],
         shared: Option<&ScopeShared>,
     ) -> Result<ForcingSet, String> {
-        let base = self.base(prog, forcing, p)?;
-        if self.slots.is_empty() {
+        let base = self.base(prog, forcing)?;
+        if self.slots.is_empty() && self.kept_slots.is_empty() {
             return Ok(base);
         }
-        if let Some(scope) = SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().clone()) {
+        let kept = self.kept_values(p)?;
+        let scope = (!self.slots.is_empty())
+            .then(|| SCOPED_ARRAY_INPUTS.with(|scope| scope.borrow().clone()))
+            .flatten();
+        if let Some(scope) = scope {
             let mut sets = scope.0.lock().expect("scoped array inputs");
-            let epoch = base.epoch();
-            if let Some(fs) = sets.get(&epoch) {
+            let key = (base.epoch(), kept.0);
+            if let Some(fs) = sets.get(&key) {
                 return Ok(fs.clone());
             }
             crate::profile::domain_copy(
                 "array parameters compared or copied",
                 self.slots.iter().map(|(_, r)| r.len()).sum(),
             );
-            let fields = shared.map(|s| self.fields(s, p));
-            let fs = self.fill(base, p, fields.as_deref())?;
-            sets.insert(epoch, fs.clone());
+            let mut bufs = kept.1;
+            self.fields(&mut bufs, p, shared);
+            let mut cache = self.cache.lock().expect("array inputs");
+            let fs = cache.filled(&base, &bufs)?;
+            sets.insert(key, fs.clone());
             return Ok(fs);
         }
-        self.cached_fill(base, p, shared)
+        self.cached_fill(base, kept, p, shared)
     }
 
     /// Reuse the last epoch across scopes when the base and fields agree.
     fn cached_fill(
         &self,
         base: ForcingSet,
+        (generation, mut bufs): (u64, Lent<SlotBuffers>),
         p: &[f64],
         shared: Option<&ScopeShared>,
     ) -> Result<ForcingSet, String> {
@@ -2416,13 +2579,10 @@ impl ArrayInputs {
             self.slots.iter().map(|(_, r)| r.len()).sum(),
         );
         let mut cache = self.cache.lock().expect("array inputs");
-        if let Some(kept) = &*cache {
-            if kept.base_epoch == base.epoch()
-                && self.slots.iter().enumerate().all(|(i, (slot, r))| {
-                    let values = match &kept.fields {
-                        Some(fields) => &fields[i],
-                        None => kept.set.buffer(*slot),
-                    };
+        if let Some(last) = &cache.last {
+            let arrays = &last.bufs[self.kept_slots.len()..];
+            if (last.base_epoch, last.generation) == (base.epoch(), generation)
+                && arrays.iter().zip(&self.slots).all(|((_, values), (_, r))| {
                     field_work::count(&field_work::FIELD_COMPARISONS);
                     values
                         .iter()
@@ -2430,45 +2590,36 @@ impl ArrayInputs {
                         .all(|(a, b)| a.to_bits() == b.to_bits())
                 })
             {
-                return Ok(kept.set.clone());
+                return Ok(last.set.clone());
             }
         }
-        let epoch = base.epoch();
-        let fields = shared.map(|s| self.fields(s, p));
-        let set = self.fill(base, p, fields.as_deref())?;
-        *cache = Some(CachedArraySet {
-            base_epoch: epoch,
+        // It goes first, so that its set and buffers can be filled again.
+        cache.last = None;
+        self.fields(&mut bufs, p, shared);
+        let set = cache.filled(&base, &bufs)?;
+        cache.last = Some(CachedArraySet {
+            base_epoch: base.epoch(),
+            generation,
             set: set.clone(),
-            fields,
+            bufs,
         });
         Ok(set)
     }
 
-    fn fields(&self, shared: &ScopeShared, p: &[f64]) -> Vec<Arc<[f64]>> {
-        self.slots
-            .iter()
-            .map(|(_, r)| shared.held.field(p, r))
-            .collect()
-    }
-
-    fn fill(
-        &self,
-        mut fs: ForcingSet,
-        p: &[f64],
-        fields: Option<&[Arc<[f64]>]>,
-    ) -> Result<ForcingSet, String> {
-        for (i, (slot, r)) in self.slots.iter().enumerate() {
-            let values = match fields {
-                Some(fields) => Arc::clone(&fields[i]),
+    /// Adds the array parameters' slots and their values at `p` to `bufs`: the
+    /// scope's, or, without one, any buffer with the same values.
+    fn fields(&self, bufs: &mut SlotBuffers, p: &[f64], shared: Option<&ScopeShared>) {
+        let buffers = self.versions.buffers();
+        bufs.extend(self.slots.iter().map(|(slot, r)| {
+            let values = match shared {
+                Some(shared) => shared.held.field(p, r, buffers),
                 None => {
                     field_work::count(&field_work::FIELD_COPIES);
-                    Arc::from(&p[r.clone()])
+                    buffers.filled(r.clone(), &p[r.clone()], true)
                 }
             };
-            let values = self.buffers.shared(i, values);
-            fs = fs.replace(*slot, values).map_err(|e| e.to_string())?;
-        }
-        Ok(fs)
+            (*slot, values)
+        }));
     }
 }
 
@@ -2562,6 +2713,8 @@ pub(crate) struct ScopeCells {
     /// Per cell, the runs of the operator's written fields that lie on it
     /// ([`Program::cell_runs`]); `None` when the layout does not allow it.
     writes: Mutex<HashMap<Vec<i32>, Option<WriteRuns>>>,
+    /// The lists of these of right-hand sides that have ended.
+    written: Arc<Spare<WrittenAt>>,
     /// The document's lane programs over the sets, for a group run as a
     /// lane of a batch (D231); `None` inside when it has none.
     lanes: std::sync::OnceLock<Option<Arc<crate::lanes::CellLanes>>>,
@@ -2577,6 +2730,7 @@ impl ScopeCells {
             several: std::sync::OnceLock::new(),
             sets,
             writes: Mutex::new(HashMap::new()),
+            written: Default::default(),
             lanes: std::sync::OnceLock::new(),
             wide: Mutex::default(),
         })
@@ -2588,6 +2742,16 @@ type Alone<'a> = dyn Fn(&mut dyn FnMut(&[f64])) -> Result<(), String> + 'a;
 
 /// Runs `(canonical start, program offset, length)` of written fields.
 type WriteRuns = Arc<[(usize, usize, usize)]>;
+
+/// Those of each cell of one evaluation.
+#[derive(Default)]
+struct WrittenAt {
+    runs: Vec<WriteRuns>,
+    /// Where the lists of `runs` lie, when there are several cells.
+    seen: HashSet<usize>,
+}
+
+impl crate::algebraic::Refilled for WrittenAt {}
 
 /// How many cells one batch of an evaluation inside a [`CellScope`] of one
 /// cell holds, a group's of a grouped subcycle.
@@ -3455,38 +3619,36 @@ impl Document {
     /// always the same list for one document) on each of the cells: the
     /// only elements of an evaluation's result that are specified there.
     /// `None` outside such a scope, or when the layout does not allow it.
-    fn scoped_write_runs(&self, writes: &[(usize, usize, usize)]) -> Option<Vec<WriteRuns>> {
+    fn scoped_write_runs(&self, writes: &[(usize, usize, usize)]) -> Option<Lent<WrittenAt>> {
         // A shifted document's result is remapped from a whole-domain one.
         if self.remap.is_some() {
             return None;
         }
         let (sc, cells) = self.scope_cells()?;
-        self.cell_write_runs(&sc, &cells, writes).collect()
-    }
-
-    fn cell_write_runs<'a>(
-        &'a self,
-        sc: &'a ScopeCells,
-        cells: &'a [i32],
-        writes: &'a [(usize, usize, usize)],
-    ) -> impl Iterator<Item = Option<WriteRuns>> + 'a {
         let d = sc.sets.len();
-        // Repeated cells overwrite the same output rows in the cell program.
-        // Add each row once, and skip the set lookup for a single cell.
-        let mut seen = HashSet::new();
-        cells
-            .chunks_exact(d)
-            .filter(move |&cell| cells.len() <= d || seen.insert(cell))
-            .map(move |cell| {
-                let mut map = sc.writes.lock().expect("write runs");
-                if let Some(r) = map.get(cell) {
-                    return r.clone();
+        let mut at = Lent::of(Some(&sc.written));
+        let WrittenAt { runs, seen } = &mut *at;
+        runs.clear();
+        seen.clear();
+        let mut found = sc.writes.lock().expect("write runs");
+        for cell in cells.chunks_exact(d) {
+            let of = match found.get(cell) {
+                Some(of) => of.clone(),
+                None => {
+                    let of = self.prog.cell_runs(writes, &sc.sets, cell);
+                    let of: Option<WriteRuns> = of.map(Arc::from);
+                    found.insert(cell.to_vec(), of.clone());
+                    of
                 }
-                let r: Option<WriteRuns> =
-                    self.prog.cell_runs(writes, &sc.sets, cell).map(Arc::from);
-                map.insert(cell.to_vec(), r.clone());
-                r
-            })
+            }?;
+            // A repeated cell overwrites the same output rows in the cell
+            // program: each is added once. A cell has one list of runs.
+            if cells.len() <= d || seen.insert(of.as_ptr() as usize) {
+                runs.push(of);
+            }
+        }
+        drop(found);
+        Some(at)
     }
 
     /// The document's lane programs over the scope's sets, when they serve
@@ -3672,17 +3834,9 @@ impl Document {
         let whole = self.whole_in_group();
         crate::profile::whole_document(&self.label, whole, || {
             let fs = self.inputs(Some(u), p, t)?;
-            let mut keep = Vec::new();
-            self.handed.values(false, &mut keep)?;
-            eval_state(
-                &self.prog,
-                u,
-                pv,
-                t,
-                &fs,
-                &self.handed.extra(extra, &keep),
-                g,
-            )
+            let keep = self.handed.values(false)?;
+            let extra = self.handed.extra(extra.iter().copied(), &keep);
+            eval_state(&self.prog, u, pv, t, &fs, &extra, g)
         })
     }
 
@@ -3793,9 +3947,8 @@ impl Document {
             ParamSource::Fixed(x) => x,
         };
         let fs = self.inputs::<f64>(None, p, t)?;
-        let mut keep = Vec::new();
-        self.handed.values(true, &mut keep)?;
-        let extra = self.handed.extra(&[], &keep);
+        let keep = self.handed.values(true)?;
+        let extra = self.handed.extra([], &keep);
         self.eval_scoped(sc, cells, read, pv, t, &fs, &extra, &keep, g)
     }
 
@@ -3870,8 +4023,7 @@ impl Document {
         };
         let fs = self.inputs(scoped.is_none().then_some(u), p, t)?;
         // §6.14: a reader's handed states.
-        let mut keep = Vec::new();
-        self.handed.values(scoped.is_some(), &mut keep)?;
+        let keep = self.handed.values(scoped.is_some())?;
         if self.holds() {
             // §5.4.1: the held states from the values held at the step's
             // start.
@@ -3885,11 +4037,13 @@ impl Document {
                 None => Ok(None),
             }
             };
-            let mut taken: Vec<(&Arc<HeldState>, Option<HeldValues>, &[usize])> = Vec::new();
+            // At most one of each.
+            type Taken<'a> = (&'a Arc<HeldState>, Option<HeldValues>, &'a [usize]);
+            let mut taken: [Option<Taken<'_>>; 2] = [None, None];
             match &self.held {
                 None => {}
                 Some((state, HeldBinding::State(offs))) => {
-                    taken.push((state, current(state)?, offs))
+                    taken[0] = Some((state, current(state)?, offs))
                 }
                 Some((state, HeldBinding::Array(slots))) => {
                     let current = current(state)?;
@@ -3907,6 +4061,7 @@ impl Document {
                         Some(holds) => holds.forcing_set(id(state), fs.epoch(), fill)?,
                         None => fill()?,
                     };
+                    let extra = self.handed.extra([], &keep);
                     if let Some((sc, cells)) = scoped {
                         return self.eval_scoped(
                             &sc,
@@ -3915,30 +4070,22 @@ impl Document {
                             pv,
                             t,
                             &set,
-                            &self.handed.extra(&[], &keep),
+                            &extra,
                             &keep,
                             g,
                         );
                     }
-                    return eval_state(
-                        &self.prog,
-                        u,
-                        pv,
-                        t,
-                        &set,
-                        &self.handed.extra(&[], &keep),
-                        g,
-                    );
+                    return eval_state(&self.prog, u, pv, t, &set, &extra, g);
                 }
             }
             if let Some((state, offs)) = &self.held_once {
-                taken.push((state, current(state)?, offs));
+                taken[1] = Some((state, current(state)?, offs));
             }
-            let mut extra: Vec<(usize, &[f64])> = Vec::new();
-            for (state, current, offs) in &taken {
+            let extra = taken.iter().flatten().flat_map(|(state, current, offs)| {
                 let vals = current.as_deref().unwrap_or(&state.initial);
-                extra.extend(offs.iter().zip(vals).map(|(&o, v)| (o, v.as_slice())));
-            }
+                offs.iter().zip(vals).map(|(&o, v)| (o, v.as_slice()))
+            });
+            let extra = self.handed.extra(extra, &keep);
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
                     &sc,
@@ -3947,22 +4094,15 @@ impl Document {
                     pv,
                     t,
                     &fs,
-                    &self.handed.extra(&extra, &keep),
+                    &extra,
                     &keep,
                     g,
                 );
             }
-            return eval_state(
-                &self.prog,
-                u,
-                pv,
-                t,
-                &fs,
-                &self.handed.extra(&extra, &keep),
-                g,
-            );
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         if self.remap.is_none() && self.shifts.is_empty() {
+            let extra = self.handed.extra([], &keep);
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
                     &sc,
@@ -3971,12 +4111,12 @@ impl Document {
                     pv,
                     t,
                     &fs,
-                    &self.handed.extra(&[], &keep),
+                    &extra,
                     &keep,
                     g,
                 );
             }
-            return eval_state(&self.prog, u, pv, t, &fs, &self.handed.extra(&[], &keep), g);
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         }
         // A shifted document: its shift states from `p` (0 past its end),
         // its output in the plan document's layout; a shifted product
@@ -3990,12 +4130,8 @@ impl Document {
                     .collect()
             })
             .collect();
-        let extra: Vec<(usize, &[f64])> = self
-            .shifts
-            .iter()
-            .zip(&vals)
-            .map(|(&(off, _, _), v)| (off, &v[..]))
-            .collect();
+        let extra = (self.shifts.iter().zip(&vals)).map(|(&(off, _, _), v)| (off, &v[..]));
+        let extra = self.handed.extra(extra, &keep);
         let Some((blocks, n)) = self.remap.as_ref() else {
             if let Some((sc, cells)) = scoped {
                 return self.eval_scoped(
@@ -4005,20 +4141,12 @@ impl Document {
                     pv,
                     t,
                     &fs,
-                    &self.handed.extra(&extra, &keep),
+                    &extra,
                     &keep,
                     g,
                 );
             }
-            return eval_state(
-                &self.prog,
-                u,
-                pv,
-                t,
-                &fs,
-                &self.handed.extra(&extra, &keep),
-                g,
-            );
+            return eval_state(&self.prog, u, pv, t, &fs, &extra, g);
         };
         let remap = |du: &[f64]| {
             let mut out = vec![0.0; *n];
@@ -4035,20 +4163,12 @@ impl Document {
                 pv,
                 t,
                 &fs,
-                &self.handed.extra(&extra, &keep),
+                &extra,
                 &keep,
                 remap,
             );
         }
-        eval_state(
-            &self.prog,
-            u,
-            pv,
-            t,
-            &fs,
-            &self.handed.extra(&extra, &keep),
-            remap,
-        )
+        eval_state(&self.prog, u, pv, t, &fs, &extra, remap)
     }
 
     /// Reads the shifts of `p` past the plan's parameters into this shifted
@@ -4318,15 +4438,32 @@ fn cell_position(index: &crate::operator::CellEntries, cell: &[i32]) -> Option<u
 enum ScopedEntries<'a> {
     /// Those of one cell, at its position in the index.
     Cell(Arc<crate::operator::CellEntries>, usize),
-    Cells(Cow<'a, [JacobianEntry]>),
+    /// Those of every cell.
+    All(&'a [JacobianEntry]),
+    /// Those of several cells ([`entries_at_cells`]).
+    At(Lent<SelectedEntries>),
 }
+
+/// The entries selected at several cells and the lists they are found with,
+/// which the next selection fills again.
+#[derive(Debug, Default)]
+pub(crate) struct SelectedEntries {
+    at: Vec<JacobianEntry>,
+    /// The cells met, then the rows of their entries.
+    seen: HashSet<usize>,
+    /// The memory of the list of the cells' entries.
+    groups: Vec<&'static [JacobianEntry]>,
+}
+
+impl crate::algebraic::Refilled for SelectedEntries {}
 
 impl std::ops::Deref for ScopedEntries<'_> {
     type Target = [JacobianEntry];
     fn deref(&self) -> &[JacobianEntry] {
         match self {
             Self::Cell(index, pos) => &index.cells[pos],
-            Self::Cells(entries) => entries,
+            Self::All(entries) => entries,
+            Self::At(selected) => &selected.at,
         }
     }
 }
@@ -4337,10 +4474,17 @@ fn entries_at_cells<'a>(
     all: &'a [JacobianEntry],
     index: &crate::operator::CellEntries,
     cells: &[i32],
-) -> Option<Cow<'a, [JacobianEntry]>> {
+) -> Option<ScopedEntries<'a>> {
     let d = index.extents.len().max(1);
-    let mut seen = HashSet::new();
-    let mut groups = Vec::new();
+    let mut selected = Lent::of(Some(&index.selected));
+    let SelectedEntries {
+        at,
+        seen,
+        groups: spare,
+    } = &mut *selected;
+    at.clear();
+    seen.clear();
+    let mut groups: Vec<&[JacobianEntry]> = std::mem::take(spare);
     let mut count = 0;
     for cell in cells.chunks(d) {
         let pos = cell_position(index, cell)?;
@@ -4354,10 +4498,13 @@ fn entries_at_cells<'a>(
     }
     // A team part's DOFs already restrict its entries to the scope.
     if count == all.len() {
-        return Some(Cow::Borrowed(all));
+        *spare = emptied(groups);
+        return Some(ScopedEntries::All(all));
     }
     if let [group] = groups.as_slice() {
-        return Some(Cow::Owned(group.to_vec()));
+        at.extend_from_slice(group);
+        *spare = emptied(groups);
+        return Some(ScopedEntries::At(selected));
     }
     if scan_scoped_entries(all.len(), count, groups.len()) {
         #[cfg(test)]
@@ -4365,25 +4512,25 @@ fn entries_at_cells<'a>(
         // Every entry in a row belongs to the same cell. Reuse the set of
         // seen cells to record their rows and scan in the original order.
         seen.clear();
-        seen.extend(groups.into_iter().flatten().map(|&(_, row, _)| row));
-        let mut at = Vec::with_capacity(count);
+        seen.extend(groups.iter().copied().flatten().map(|&(_, row, _)| row));
+        *spare = emptied(groups);
         at.extend(
             all.iter()
                 .copied()
                 .filter(|&(_, row, _)| seen.contains(&row)),
         );
-        return Some(Cow::Owned(at));
+        return Some(ScopedEntries::At(selected));
     }
     // Each bucket's first entry gives it a unique position in the merge.
     let mut next = BinaryHeap::from(groups.into_iter().map(Reverse).collect::<Vec<_>>());
-    let mut at = Vec::with_capacity(count);
     while let Some(Reverse(group)) = next.pop() {
         at.push(group[0]);
         if group.len() > 1 {
             next.push(Reverse(&group[1..]));
         }
     }
-    Some(Cow::Owned(at))
+    *spare = emptied(next.into_vec());
+    Some(ScopedEntries::At(selected))
 }
 
 /// An operator's elimination order of a leaf's variables and the entries
@@ -4944,6 +5091,7 @@ impl PlannedOperator {
             Some(Arc::new(crate::operator::CellEntries {
                 extents,
                 cells: by,
+                selected: Default::default(),
             }))
         };
         let index = match kept {
@@ -4966,7 +5114,7 @@ impl PlannedOperator {
                 return Some(ScopedEntries::Cell(index, pos));
             }
         }
-        entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
+        entries_at_cells(all, &index, cells)
     }
 
     /// The extents along the cell axes `axes` of the operator's states that
@@ -5489,14 +5637,10 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             // Element f (column-major over `ext`) lies in the cell its
             // indices along the cell axes give, column-major over them.
             for f in dofs[lo..hi].iter().map(|&j| j - start) {
-                let (mut rest, mut idx) = (f, vec![0; ext.len()]);
-                for (i, &n) in ext.iter().enumerate() {
-                    idx[i] = rest % n;
-                    rest /= n;
-                }
                 let (mut cell, mut stride) = (0, 1);
                 for &d in &at {
-                    cell += idx[d] * stride;
+                    let before: usize = ext[..d].iter().product();
+                    cell += f / before % ext[d] * stride;
                     stride *= ext[d];
                 }
                 cells.push(cell);
@@ -5927,7 +6071,7 @@ impl<T: Scalar> Operator<T> for PlannedOperator {
             };
             match &rows {
                 Some(rows) => {
-                    for runs in rows {
+                    for runs in &rows.runs {
                         for r in runs.iter() {
                             add(out, r);
                         }
@@ -9809,9 +9953,8 @@ impl DocCells {
             ParamSource::Fixed(x) => x,
         };
         let fs = d.inputs::<f64>(None, p, t)?;
-        let mut keep = Vec::new();
-        d.handed.values(true, &mut keep)?;
-        let extra = d.handed.extra(&[], &keep);
+        let keep = d.handed.values(true)?;
+        let extra = d.handed.extra([], &keep);
         let popped = self.pool.lock().expect("cell pool").pop();
         let mut s = popped.unwrap_or_else(|| d.prog.cell_scratch(&self.cp));
         // The handed values go straight into the requests where their places
@@ -9880,9 +10023,8 @@ impl DocCells {
                 };
                 let fs = d.inputs::<f64>(None, p, t)?;
                 // §6.13 (D269): its invariant states, at the cells.
-                let mut keep = Vec::new();
-                d.handed.values(true, &mut keep)?;
-                let extra = d.handed.extra(&[], &keep);
+                let keep = d.handed.values(true)?;
+                let extra = d.handed.extra([], &keep);
                 // D252: a lane's run of a node round takes its cells' columns served
                 // with the other lanes' requests; a document with no lane programs
                 // over the sets evaluates as alone.
@@ -12023,9 +12165,10 @@ mod tests {
         let index = crate::operator::CellEntries {
             extents: vec![4],
             cells: HashMap::from([(1, vec![all[0], all[2]]), (3, vec![all[1], all[3]])]),
+            selected: Default::default(),
         };
         let selected = entries_at_cells(&all, &index, &[2, 4]).unwrap();
-        assert!(std::ptr::eq(selected.as_ref(), &all[..]));
+        assert!(std::ptr::eq(&selected[..], &all[..]));
     }
 
     #[test]
@@ -12034,6 +12177,7 @@ mod tests {
         let index = crate::operator::CellEntries {
             extents: vec![all.len()],
             cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+            selected: Default::default(),
         };
         // One entry per cell. The scope covers only half the entries and
         // supplies its cells in reverse order, with one repeated cell.
@@ -12041,7 +12185,7 @@ mod tests {
         cells.push(64);
         assert!(scan_scoped_entries(all.len(), 64, 64));
         let selected = entries_at_cells(&all, &index, &cells).unwrap();
-        assert_eq!(selected.as_ref(), &all[..64]);
+        assert_eq!(&selected[..], &all[..64]);
         assert!(!scan_scoped_entries(all.len(), 2, 2));
     }
 
@@ -12051,13 +12195,14 @@ mod tests {
         let index = crate::operator::CellEntries {
             extents: vec![all.len()],
             cells: all.iter().map(|&entry| (entry.1, vec![entry])).collect(),
+            selected: Default::default(),
         };
         // 20% coverage, with an estimated 64 * 6 heap steps for 320 entries.
         let cells: Vec<_> = (1..=64).rev().collect();
         SCANNED_SCOPED_ENTRIES.set(false);
         let selected = entries_at_cells(&all, &index, &cells).unwrap();
         assert!(SCANNED_SCOPED_ENTRIES.get());
-        assert_eq!(selected.as_ref(), &all[..64]);
+        assert_eq!(&selected[..], &all[..64]);
     }
 
     /// `Operator::held_in_group` takes a document with an evaluation at the
@@ -12536,7 +12681,7 @@ mod tests {
 
         assert_eq!(
             size_of::<LiveParams>(),
-            size_of::<((usize, usize), u64, usize, Option<Arc<ScopeShared>>)>()
+            size_of::<((usize, usize), u64, usize, Arc<ScopeShared>)>()
         );
         assert_eq!(size_of::<ParamScope<'_>>(), size_of::<Vec<LiveParams>>());
     }
@@ -12555,18 +12700,24 @@ mod tests {
     }
 
     #[test]
-    fn shared_buffers_keep_live_matches_across_sweeps() {
+    fn shared_buffers_are_filled_again_once_free() {
         let buffers = SharedBuffers::default();
-        let _scope = ParamCache::new(&[], true, 128).enter();
-        let first = buffers.shared(0, Arc::from([0.0]));
-        for i in 1..128 {
-            buffers.shared(0, Arc::from([i as f64]));
+        let first = buffers.filled(0..1, &[0.0], true);
+        let other = buffers.filled(0..1, &[1.0], true);
+        let at = Arc::as_ptr(&other);
+        drop(other);
+        for i in 2..128 {
+            assert!(std::ptr::eq(
+                Arc::as_ptr(&buffers.filled(0..1, &[i as f64], true)),
+                at
+            ));
         }
-        assert!(Arc::ptr_eq(&first, &buffers.shared(0, Arc::from([0.0]))));
-        assert_eq!(
-            buffers.shared(0, Arc::from([-0.0]))[0].to_bits(),
-            (-0.0f64).to_bits()
-        );
+        assert_eq!(first[0].to_bits(), 0.0f64.to_bits());
+        assert!(Arc::ptr_eq(&first, &buffers.filled(0..1, &[0.0], true)));
+        // Equal as numbers, with other bits.
+        let negative = buffers.filled(0..1, &[-0.0], true);
+        assert_eq!(negative[0].to_bits(), (-0.0f64).to_bits());
+        assert!(!Arc::ptr_eq(&first, &buffers.filled(0..1, &[0.0], false)));
     }
 
     #[test]
@@ -12679,12 +12830,11 @@ mod tests {
             assert_eq!(switched.buffer(0), [3.0, 4.0]);
             PARAMS.with(|c| {
                 let c = c.borrow();
-                let sets = c.sets[inputs.reader].as_ref().unwrap();
-                let (_, cached) = sets.peek_mru().unwrap();
+                let (_, cached) = c.sets[inputs.reader][0].last().unwrap();
                 assert_eq!(cached.epoch(), switched.epoch());
             });
         }
-        assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+        assert!(PARAMS.with(|c| c.borrow().sets.iter().flatten().all(Vec::is_empty)));
     }
 
     #[test]
@@ -12720,7 +12870,7 @@ mod tests {
         let initial = inputs.forcing_set(&prog, base, first.as_slice()).unwrap();
         assert_eq!(initial.buffer(0), [3.0, 4.0]);
         // Discard the value-comparing cache so a hit must come from the scope.
-        inputs.cache.lock().unwrap().take();
+        inputs.cache.lock().unwrap().last.take();
         let mut second = BoundParamBuffer::new(&p, [0].into_iter());
         second.as_mut_slice()[0] = 0.5;
         assert_eq!(second.as_slice()[0], 0.5);
@@ -12904,7 +13054,7 @@ mod tests {
         let set = inputs.forcing_set(&prog, base, &p).unwrap();
         assert!(set.slots().is_empty());
         assert_eq!(set.epoch(), prog.forcing_set(base).unwrap().epoch());
-        assert!(PARAMS.with(|c| c.borrow().sets.is_empty()));
+        assert!(PARAMS.with(|c| c.borrow().sets.iter().flatten().all(Vec::is_empty)));
     }
 
     fn limit_fixture(n: usize, scalar: bool) -> PlannedFrozen {
@@ -14333,7 +14483,7 @@ mod bound_params {
         drop(scope);
         PARAMS.with(|c| {
             let c = c.borrow();
-            assert!(c.live.is_empty() && c.copies.is_empty());
+            assert!(c.live.is_empty() && c.copies.iter().all(|(id, _)| *id == 0));
         });
         assert_eq!(BoundParamBuffer::new(&p, [1].into_iter()).as_slice(), p);
         assert!(BoundParamBuffer::new(&p, [].into_iter())

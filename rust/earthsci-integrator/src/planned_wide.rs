@@ -13,7 +13,7 @@
 use super::*;
 use crate::algebraic::{refill, Lent, Spare};
 use crate::handed::{Buffers, GroupElements, Source, Store, Values};
-use crate::lanes::{emptied, CellLanes, Inputs, Request};
+use crate::lanes::{emptied, CellLanes, Request, SharedInputs};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -131,7 +131,7 @@ pub(super) struct WideInputs {
     requests: HashMap<(usize, usize), Request>,
     /// The parameters and forcing of each column's last evaluation, kept while
     /// they are the same, as what the lanes find for them is.
-    of_column: HashMap<usize, Arc<Inputs>>,
+    of_column: HashMap<usize, SharedInputs>,
     lists: Lists,
     /// The buffers of results that no driver holds any more.
     cells: Arc<Spare<Vec<i32>>>,
@@ -170,7 +170,7 @@ pub(crate) struct WideDoc<'a> {
 struct Base<'a> {
     p: &'a [f64],
     forcing: &'a Forcing,
-    inputs: Result<Arc<Inputs>, String>,
+    inputs: Result<SharedInputs, String>,
 }
 
 impl<'a> Base<'a> {
@@ -182,7 +182,7 @@ impl<'a> Base<'a> {
         forcing: &'a Forcing,
         p: &'a [f64],
         own: &[(usize, usize)],
-        kept: Option<&Arc<Inputs>>,
+        kept: Option<&SharedInputs>,
     ) -> Self {
         let value = |i: usize| match doc.p_index[i] {
             _ if own.iter().any(|&(k, _)| k == i) => f64::NAN,
@@ -190,10 +190,12 @@ impl<'a> Base<'a> {
             ParamSource::Fixed(x) => x,
         };
         let fs = doc.array_inputs.forcing_set(&doc.prog, forcing, p);
-        let (n, reads) = (doc.p_index.len(), lanes.parameter_reads());
-        let inputs = fs.map(|fs| match kept.filter(|i| i.are(n, value, reads, &fs)) {
-            Some(kept) => Arc::clone(kept),
-            None => Arc::new(Inputs::new(n, value, reads, &fs)),
+        let inputs = fs.map(|fs| {
+            let new = lanes.inputs_of(doc.p_index.len(), value, &fs);
+            match kept.filter(|i| i.same(&new)) {
+                Some(kept) => kept.clone(),
+                None => new,
+            }
         });
         Base { p, forcing, inputs }
     }
@@ -702,7 +704,7 @@ impl WideDoc<'_> {
                     let last = kept.of_column.get(&q.column);
                     let base = Base::new(doc, &lanes, forcing, q.p, own_places, last);
                     if let Ok(inputs) = &base.inputs {
-                        kept.of_column.insert(q.column, Arc::clone(inputs));
+                        kept.of_column.insert(q.column, inputs.clone());
                     }
                     bases.push(base);
                     bases.len() - 1

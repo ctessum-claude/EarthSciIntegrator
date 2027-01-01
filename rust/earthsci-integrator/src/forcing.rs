@@ -714,6 +714,9 @@ struct ArrayInputsRegistry {
     /// The number of the plan's documents' array inputs, each the index of
     /// its forcing set in a thread's sets (D260).
     readers: std::sync::atomic::AtomicUsize,
+    /// The values of the array parameters' ranges in `p`, shared by every
+    /// document that reads them.
+    buffers: crate::planned::SharedBuffers,
 }
 
 /// One array parameter update, validated against every program that reads it.
@@ -739,6 +742,11 @@ impl ArrayVersions {
     /// The number of times a set changed some array parameter's values.
     pub(crate) fn epoch(&self) -> u64 {
         self.0.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The buffers the plan's documents take array parameters' values in.
+    pub(crate) fn buffers(&self) -> &crate::planned::SharedBuffers {
+        &self.0.buffers
     }
 
     /// The index of a new reader of the array parameters, among the plan's.

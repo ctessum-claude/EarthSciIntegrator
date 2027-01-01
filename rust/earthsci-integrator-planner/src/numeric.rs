@@ -637,11 +637,28 @@ impl CellProgram {
 /// buffers for one list of cells, batch by batch, straight from the
 /// caller's state: the composition of the cell program's lane slots
 /// (`earthsci_ast::CellProgram::lane_slots`) with the program's read map.
+#[derive(Default)]
 struct LanePlan {
+    /// The first `used` are the plan's. The others keep their lists for a
+    /// plan with more.
     batches: Vec<LaneBatch>,
+    used: usize,
+}
+
+impl LanePlan {
+    fn batches(&self) -> &[LaneBatch] {
+        &self.batches[..self.used]
+    }
+}
+
+/// A list of cells and its plan; `None` where the program has none.
+struct RecentPlan {
+    cells: Vec<i32>,
+    plan: Option<Arc<LanePlan>>,
 }
 
 /// One batch of a [`LanePlan`].
+#[derive(Default)]
 struct LaneBatch {
     /// Its cells, as a range of the list's elements.
     cells: std::ops::Range<usize>,
@@ -706,7 +723,9 @@ pub struct CellScratch {
     extra_runs: HashMap<Vec<i32>, Option<ExtraRuns>>,
     /// Recent lists, most recently used first. Each plan can span the
     /// domain, so keep only a few as relaxation masks change.
-    lane_plans: VecDeque<(Vec<i32>, Option<Arc<LanePlan>>)>,
+    lane_plans: VecDeque<RecentPlan>,
+    /// Where a batch's cells lie in the lane buffers, for the next plan made.
+    lane_slots: earthsci_ast::LaneSlots,
     u: Vec<f64>,
     p: Vec<f64>,
     du: Vec<f64>,
@@ -1365,7 +1384,8 @@ impl Program {
             runs: HashMap::default(),
             extra_layout: Vec::new(),
             extra_runs: Default::default(),
-            lane_plans: VecDeque::new(),
+            lane_plans: VecDeque::with_capacity(RECENT_LANE_PLANS),
+            lane_slots: Default::default(),
             u: vec![0.0; n],
             p: vec![0.0; self.p.len()],
             du: vec![0.0; n],
@@ -1409,7 +1429,7 @@ impl Program {
     ) -> Result<R, String> {
         if let Some(plan) = self.lane_plan(s, cells) {
             self.fill_parameters(&mut s.p, p);
-            for b in &plan.batches {
+            for b in plan.batches() {
                 s.cp.eval_batch_filled(
                     &cells[b.cells.clone()],
                     &s.p,
@@ -1454,21 +1474,40 @@ impl Program {
     /// the program reads every cell's state whole (see [`Self::cell_runs`])
     /// or reads read-only inputs, which are staged through `s.u` instead.
     fn lane_plan(&self, s: &mut CellScratch, cells: &[i32]) -> Option<Arc<LanePlan>> {
-        if let Some(i) = s.lane_plans.iter().position(|(key, _)| key == cells) {
-            let entry = s.lane_plans.remove(i).expect("cached lane plan");
-            let plan = entry.1.clone();
-            s.lane_plans.push_front(entry);
+        if let Some(i) = s.lane_plans.iter().position(|recent| recent.cells == cells) {
+            let recent = s.lane_plans.remove(i).expect("cached lane plan");
+            let plan = recent.plan.clone();
+            s.lane_plans.push_front(recent);
             return plan;
         }
-        let plan = self.build_lane_plan(s, cells).map(Arc::new);
-        if s.lane_plans.len() == RECENT_LANE_PLANS {
-            s.lane_plans.pop_back();
+        // The oldest plan's lists become the new one's.
+        let (mut key, old) = match s.lane_plans.len() {
+            RECENT_LANE_PLANS => s.lane_plans.pop_back().map(|old| (old.cells, old.plan)),
+            _ => None,
         }
-        s.lane_plans.push_front((cells.to_vec(), plan.clone()));
+        .unwrap_or_default();
+        key.clear();
+        key.extend_from_slice(cells);
+        let mut plan = old.unwrap_or_default();
+        if Arc::get_mut(&mut plan).is_none() {
+            plan = Arc::default();
+        }
+        let own = Arc::get_mut(&mut plan).expect("no one else holds it");
+        let plan = self.fill_lane_plan(s, cells, own).map(|()| plan);
+        s.lane_plans.push_front(RecentPlan {
+            cells: key,
+            plan: plan.clone(),
+        });
         plan
     }
 
-    fn build_lane_plan(&self, s: &CellScratch, cells: &[i32]) -> Option<LanePlan> {
+    /// Makes `plan` the one of `cells`, in the lists it has.
+    fn fill_lane_plan(
+        &self,
+        s: &mut CellScratch,
+        cells: &[i32],
+        plan: &mut LanePlan,
+    ) -> Option<()> {
         let d = s.reads.sets.len();
         if d == 0 || cells.is_empty() {
             return None;
@@ -1497,17 +1536,30 @@ impl Program {
             of
         });
         let per = cp.capacity() * d;
-        let mut batches = Vec::new();
+        plan.used = 0;
+        let slots = &mut s.lane_slots;
         let mut at = 0;
         while at < cells.len() {
             let end = (at + per).min(cells.len());
-            let slots = cp.lane_slots(&cells[at..end]).ok()?;
+            cp.lane_slots_into(&cells[at..end], slots).ok()?;
             if slots.aux.iter().any(|&a| a != usize::MAX) {
                 return None;
             }
-            let mut reads = Vec::new();
-            let mut staged_reads = Vec::new();
-            let mut by_slot = Vec::new();
+            if plan.used == plan.batches.len() {
+                plan.batches.push(LaneBatch::default());
+            }
+            let batch = &mut plan.batches[plan.used];
+            plan.used += 1;
+            batch.cells = at..end;
+            let LaneBatch {
+                reads,
+                staged_reads,
+                by_slot,
+                ..
+            } = batch;
+            reads.clear();
+            staged_reads.clear();
+            by_slot.clear();
             for (dst, &slot) in slots.u.iter().enumerate() {
                 if slot == usize::MAX {
                     continue;
@@ -1520,15 +1572,9 @@ impl Program {
                 }
             }
             by_slot.sort_unstable();
-            batches.push(LaneBatch {
-                cells: at..end,
-                reads,
-                staged_reads,
-                by_slot,
-            });
             at = end;
         }
-        Some(LanePlan { batches })
+        Some(())
     }
 
     /// [`Program::eval_cells_with_extra`] with the evaluation done by
@@ -1720,6 +1766,16 @@ impl Program {
     /// or one of the wrong length, is an error. Sets are kept for the last
     /// few `f`s, so asking again is cheap.
     pub fn forcing_set(&self, f: &Forcing) -> Result<ForcingSet, String> {
+        self.forcing_set_but(f, |_| false)
+    }
+
+    /// As [`Self::forcing_set`], with defaults in the slots that `later` says
+    /// the caller fills itself, whatever `f` has: always the same ones.
+    pub fn forcing_set_but(
+        &self,
+        f: &Forcing,
+        later: impl Fn(usize) -> bool,
+    ) -> Result<ForcingSet, String> {
         let slots = self.prog.forcing_slots();
         if slots.is_empty() {
             return Ok(self.forcing.clone());
@@ -1732,7 +1788,7 @@ impl Program {
             .iter()
             .enumerate()
             .map(|(i, slot)| {
-                if slot.kind == earthsci_ast::SlotKind::ArrayParameter {
+                if slot.kind == earthsci_ast::SlotKind::ArrayParameter || later(i) {
                     if let Some(Some(buf)) = sets.values.get(i) {
                         return Ok(Arc::clone(buf));
                     }
@@ -3152,7 +3208,10 @@ mod tests {
                     selected,
                 )
                 .unwrap();
-            let plan = direct.lane_plans[0].1.as_ref().expect("direct lane plan");
+            let plan = direct.lane_plans[0]
+                .plan
+                .as_ref()
+                .expect("direct lane plan");
             assert_eq!(plan.batches.len(), 3);
             assert_eq!(plan.batches[2].cells, 4..5);
             assert!(direct.runs.is_empty());
@@ -3195,6 +3254,36 @@ mod tests {
         assert_eq!(scratch.lane_plans.len(), RECENT_LANE_PLANS);
         assert!(old.upgrade().is_none());
         assert!(prog.lane_plan(&mut scratch, &first).is_some());
+    }
+
+    /// A plan that falls out of the recent ones gives its lists to the next,
+    /// whose contents are those of one made in new lists.
+    #[test]
+    fn a_new_lane_plan_takes_the_lists_of_the_oldest() {
+        let prog = cell_test_program();
+        let cell = prog.cell_program(&["cell".into()], 2).unwrap();
+        let mut scratch = prog.cell_scratch(&cell);
+        let lists = |plan: &LanePlan| -> Vec<_> {
+            let of = plan.batches.iter();
+            of.map(|b| (b.reads.as_ptr(), b.by_slot.as_ptr())).collect()
+        };
+        let oldest = lists(&prog.lane_plan(&mut scratch, &[1, 2, 3, 4, 5]).unwrap());
+        assert_eq!(oldest.len(), 3);
+        for first in 1..RECENT_LANE_PLANS as i32 {
+            prog.lane_plan(&mut scratch, &[first]).unwrap();
+        }
+        let plan = prog.lane_plan(&mut scratch, &[5, 3, 2]).unwrap();
+        assert_eq!(lists(&plan), oldest);
+        let new = prog
+            .lane_plan(&mut prog.cell_scratch(&cell), &[5, 3, 2])
+            .unwrap();
+        assert_eq!((plan.batches().len(), new.batches().len()), (2, 2));
+        for (a, b) in plan.batches().iter().zip(new.batches()) {
+            assert_eq!(a.cells, b.cells);
+            assert_eq!(a.reads, b.reads);
+            assert_eq!(a.staged_reads, b.staged_reads);
+            assert_eq!(a.by_slot, b.by_slot);
+        }
     }
 
     #[test]

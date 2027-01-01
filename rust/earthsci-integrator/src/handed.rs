@@ -8,6 +8,7 @@
 //! which shares its thread with the other lanes, keeps its own store and
 //! swaps it in for each of its runs ([`StoreScope`]).
 
+use crate::algebraic::{emptied, Spare};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -312,14 +313,81 @@ pub(crate) enum Source {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Binding {
     pub(crate) slots: Vec<(Source, usize, usize, usize)>,
+    lists: SpareLists,
+}
+
+/// Values of states to set in an evaluation: the program offset of the first,
+/// and the values.
+type Given<'a> = (usize, &'a [f64]);
+
+/// The lists of the evaluations that have ended, for the next ones.
+#[derive(Debug, Default)]
+struct SpareLists {
+    keep: Spare<Vec<Arc<Values>>>,
+    given: Spare<Vec<Given<'static>>>,
+}
+
+impl Clone for SpareLists {
+    /// A document made from another has lists of its own.
+    fn clone(&self) -> Self {
+        SpareLists::default()
+    }
+}
+
+/// The sources' values of one evaluation, kept alive while it runs.
+pub(crate) struct Kept<'b> {
+    of: Vec<Arc<Values>>,
+    home: &'b SpareLists,
+}
+
+impl std::ops::Deref for Kept<'_> {
+    type Target = [Arc<Values>];
+    fn deref(&self) -> &[Arc<Values>] {
+        &self.of
+    }
+}
+
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        if self.of.capacity() > 0 {
+            self.of.clear();
+            self.home.keep.give(std::mem::take(&mut self.of));
+        }
+    }
+}
+
+/// The states one evaluation sets ([`Binding::extra`]).
+pub(crate) struct Extra<'a> {
+    of: Vec<Given<'a>>,
+    home: &'a SpareLists,
+}
+
+impl<'a> std::ops::Deref for Extra<'a> {
+    type Target = [Given<'a>];
+    fn deref(&self) -> &[Given<'a>] {
+        &self.of
+    }
+}
+
+impl Drop for Extra<'_> {
+    fn drop(&mut self) {
+        self.home.given.give(emptied(std::mem::take(&mut self.of)));
+    }
 }
 
 impl Binding {
-    /// The values to set, `(offset, values)`, with the sources' values kept
-    /// alive in `keep`; an error when a span is not open or the thread is
-    /// in no invocation of the solve, or when the values were evaluated at
-    /// a group's cells and the reader is not (`at_cells`).
-    pub(crate) fn values(&self, at_cells: bool, keep: &mut Vec<Arc<Values>>) -> Result<(), String> {
+    /// The sources' values, by slot; an error when a span is not open or the
+    /// thread is in no invocation of the solve, or when the values were
+    /// evaluated at a group's cells and the reader is not (`at_cells`).
+    pub(crate) fn values(&self, at_cells: bool) -> Result<Kept<'_>, String> {
+        let mut keep = Kept {
+            of: if self.slots.is_empty() {
+                Vec::new()
+            } else {
+                self.lists.keep.take()
+            },
+            home: &self.lists,
+        };
         for &(source, _, _, _) in &self.slots {
             let v = match source {
                 Source::Span(key) => get(key).ok_or_else(|| {
@@ -339,25 +407,29 @@ impl Binding {
                 }
                 .to_string());
             }
-            keep.push(v);
+            keep.of.push(v);
         }
-        Ok(())
+        Ok(keep)
     }
 
     /// `extra` with the full fields from `keep` appended. The cell values
     /// are placed directly in the cell scratch by [`Binding::fill_cells`].
     pub(crate) fn extra<'a>(
-        &self,
-        extra: &[(usize, &'a [f64])],
+        &'a self,
+        extra: impl IntoIterator<Item = Given<'a>>,
         keep: &'a [Arc<Values>],
-    ) -> Vec<(usize, &'a [f64])> {
-        let mut out = extra.to_vec();
+    ) -> Extra<'a> {
+        let mut out: Vec<Given<'a>> = self.lists.given.take();
+        out.extend(extra);
         for (&(_, idx, off, _), v) in self.slots.iter().zip(keep) {
             if let Buffers::Whole(vals) = &v.vals {
                 out.push((off, &vals[idx][..]));
             }
         }
-        out
+        Extra {
+            of: out,
+            home: &self.lists,
+        }
     }
 
     /// Fills the already gathered cell values into the reader's scratch.
