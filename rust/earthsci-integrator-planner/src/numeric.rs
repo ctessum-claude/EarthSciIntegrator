@@ -1766,6 +1766,16 @@ impl Program {
     /// or one of the wrong length, is an error. Sets are kept for the last
     /// few `f`s, so asking again is cheap.
     pub fn forcing_set(&self, f: &Forcing) -> Result<ForcingSet, String> {
+        self.forcing_set_but(f, |_| false)
+    }
+
+    /// As [`Self::forcing_set`], with defaults in the slots that `later` says
+    /// the caller fills itself, whatever `f` has: always the same ones.
+    pub fn forcing_set_but(
+        &self,
+        f: &Forcing,
+        later: impl Fn(usize) -> bool,
+    ) -> Result<ForcingSet, String> {
         let slots = self.prog.forcing_slots();
         if slots.is_empty() {
             return Ok(self.forcing.clone());
@@ -1778,7 +1788,7 @@ impl Program {
             .iter()
             .enumerate()
             .map(|(i, slot)| {
-                if slot.kind == earthsci_ast::SlotKind::ArrayParameter {
+                if slot.kind == earthsci_ast::SlotKind::ArrayParameter || later(i) {
                     if let Some(Some(buf)) = sets.values.get(i) {
                         return Ok(Arc::clone(buf));
                     }
