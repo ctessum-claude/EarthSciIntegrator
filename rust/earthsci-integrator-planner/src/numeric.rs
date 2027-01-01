@@ -743,8 +743,6 @@ struct ForcingSets {
     values: Vec<Option<Arc<[f64]>>>,
     /// The defaults with the values set, once built.
     defaults: Option<ForcingSet>,
-    /// Array slots' default buffers, shared by the sets that use them.
-    default_bufs: Vec<Option<Arc<[f64]>>>,
 }
 
 /// The threads one whole-domain evaluation of a [`Program`] may run on,
@@ -1720,6 +1718,20 @@ impl Program {
     /// or one of the wrong length, is an error. Sets are kept for the last
     /// few `f`s, so asking again is cheap.
     pub fn forcing_set(&self, f: &Forcing) -> Result<ForcingSet, String> {
+        self.forcing_set_but(f, |_| false)
+    }
+
+    /// [`Program::forcing_set`] that leaves the default in the slots for
+    /// which `later` holds, for a caller that fills them itself. `later` is
+    /// the same for every `f`: a kept set is found by `f` alone.
+    ///
+    /// The set is made with one list of buffers, whatever the number of
+    /// slots, and shares the program's own default buffers.
+    pub fn forcing_set_but(
+        &self,
+        f: &Forcing,
+        later: impl Fn(usize) -> bool,
+    ) -> Result<ForcingSet, String> {
         let slots = self.prog.forcing_slots();
         if slots.is_empty() {
             return Ok(self.forcing.clone());
@@ -1728,30 +1740,21 @@ impl Program {
         if let Some((_, fs)) = sets.recent.iter().find(|(id, _)| *id == f.id()) {
             return Ok(fs.clone());
         }
-        let bufs = slots
-            .iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                if slot.kind == earthsci_ast::SlotKind::ArrayParameter {
-                    if let Some(Some(buf)) = sets.values.get(i) {
-                        return Ok(Arc::clone(buf));
-                    }
-                    if sets.default_bufs.is_empty() {
-                        sets.default_bufs.resize(slots.len(), None);
-                    }
-                    let default = sets.default_bufs[i]
-                        .get_or_insert_with(|| Arc::from(self.forcing.buffer(i)));
-                    return Ok(Arc::clone(default));
-                }
-                f.bufs().get(&slot.name).cloned().ok_or_else(|| {
-                    format!(
-                        "the program's forcing slot {} has no buffer in the forcing set",
-                        slot.name
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let fs = ForcingSet::new(&self.prog, bufs)
+        let is_field = |k: usize| slots[k].kind != earthsci_ast::SlotKind::ArrayParameter;
+        let buffer = |k: usize| match is_field(k) {
+            true if later(k) => None,
+            true => f.bufs().get(&slots[k].name),
+            false => sets.values.get(k)?.as_ref(),
+        };
+        let absent = |&k: &usize| is_field(k) && !later(k) && buffer(k).is_none();
+        if let Some(k) = (0..slots.len()).find(absent) {
+            return Err(format!(
+                "the program's forcing slot {} has no buffer in the forcing set",
+                slots[k].name
+            ));
+        }
+        let filled = (0..slots.len()).filter_map(|k| Some((k, Arc::clone(buffer(k)?))));
+        let fs = (self.forcing.replace_slots(filled))
             .map_err(|e| format!("EarthSciAST forcing set: {e}"))?;
         if sets.recent.len() >= 8 {
             sets.recent.remove(0);
@@ -1763,26 +1766,14 @@ impl Program {
     /// The default forcing set, with the array parameters' values set by
     /// [`Program::set_array_parameter`].
     fn default_set(&self) -> Result<ForcingSet, String> {
-        if self.prog.forcing_slots().is_empty() {
-            return Ok(self.forcing.clone());
-        }
         let mut sets = self.sets.lock().expect("forcing sets");
-        if sets.values.iter().all(Option::is_none) {
-            return Ok(self.forcing.clone());
-        }
         if let Some(fs) = &sets.defaults {
             return Ok(fs.clone());
         }
-        let bufs = (0..self.prog.forcing_slots().len())
-            .map(|i| {
-                sets.values
-                    .get(i)
-                    .cloned()
-                    .flatten()
-                    .unwrap_or_else(|| Arc::from(self.forcing.buffer(i)))
-            })
-            .collect();
-        let fs = ForcingSet::new(&self.prog, bufs)
+        let values = sets.values.iter().enumerate();
+        let fs = self
+            .forcing
+            .replace_slots(values.filter_map(|(i, v)| Some((i, Arc::clone(v.as_ref()?)))))
             .map_err(|e| format!("EarthSciAST forcing set: {e}"))?;
         sets.defaults = Some(fs.clone());
         Ok(fs)
@@ -2867,9 +2858,12 @@ mod tests {
         assert_eq!(first.buffer(s), [9.0, 10.0]);
         assert_eq!(second.buffer(s), [11.0, 12.0]);
         assert!(std::ptr::eq(first.buffer(a), second.buffer(a)));
-        let sets = prog.sets.lock().unwrap();
-        assert!(sets.default_bufs[b].is_none());
-        assert!(sets.default_bufs[s].is_none());
+        // The program's own buffer, not a copy of it.
+        let own = prog.program().default_forcing();
+        assert!(std::ptr::eq(first.buffer(a), own.buffer(a)));
+        let defaults = prog.default_set().unwrap();
+        assert!(std::ptr::eq(defaults.buffer(a), own.buffer(a)));
+        assert_eq!(defaults.buffer(b), [7.0, 8.0]);
     }
 
     /// A whole-domain program large enough for EarthSciAST to split its
