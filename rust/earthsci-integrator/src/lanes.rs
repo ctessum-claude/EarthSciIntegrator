@@ -46,7 +46,6 @@ struct LaneDoc {
     u_fill: Vec<(usize, Source)>,
     aux_fill: Vec<(usize, Source)>,
     u_len: usize,
-    aux_len: usize,
     pool: Mutex<Vec<Scratch>>,
     own: Mutex<BufferPool>,
     /// Lane-program calls made, over the program's life (tests read it
@@ -165,7 +164,6 @@ impl LaneDoc {
         Ok(LaneDoc {
             label: doc.label.clone(),
             u_len: layout.u_len,
-            aux_len: layout.aux_len,
             lanes,
             prog,
             p_of: doc.p_index.clone(),
