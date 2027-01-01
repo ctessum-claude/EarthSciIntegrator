@@ -2061,13 +2061,12 @@ impl LaneSource {
     }
 
     fn wrap(&self, lanes: LaneProgram) -> LaneDoc {
-        let (u_len, aux_len) = (lanes.layout().u_len, lanes.layout().aux_len);
+        let u_len = lanes.layout().u_len;
         let held = lanes.layout().aux.iter();
         let aux_fill = held.map(|b| (b.offset, Source::Leaf(0))).collect();
         LaneDoc {
             label: self.label.clone(),
             u_len,
-            aux_len,
             lanes,
             prog: self.prog.clone(),
             p_of: self.p_of.clone(),
