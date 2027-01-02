@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 const STILL_MADE: [[usize; 2]; 4] = [[3197, 3101], [7314, 7220], [13017, 12865], [18732, 18686]];
 
 /// The same for the real column, one at a time.
-const REAL_COLUMN_STILL_MADE: usize = 23315;
+const REAL_COLUMN_STILL_MADE: usize = 16015;
 
 /// What to do when the stored plan of the real column cannot be used.
 const PLAN_AGAIN: &str = "The stored plan of the real column cannot be used. If the plan \
