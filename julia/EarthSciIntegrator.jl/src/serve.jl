@@ -61,11 +61,11 @@ The names form requires an EarthSciAST build that includes EarthSciAST#1103.
 """
 function PlanServer(
         dir::AbstractString; threads::Integer = 1, model = nothing, cache_root = nothing,
-        url_overrides = Dict{String, String}(), array_parameters = nothing, passes = nothing
+        url_overrides = Dict{String, String}(), array_parameters = nothing, passes = nothing, cache = nothing, lifted::Bool = false
     )
     named = array_parameters === nothing ? nothing : Set{String}(String(x) for x in array_parameters)
     run, pp = build_plan_run(
-        dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true), passes, initial_fill = SERVE_UNSET
+        dir; threads, model, cache_root, url_overrides, array_parameters = something(named, true), passes, initial_fill = SERVE_UNSET, cache, lifted
     )
     run.planned_output === nothing || throw(UnsupportedError("serve mode does not support plans with Zarr output sinks"))
     plan = pp.plan
@@ -333,7 +333,7 @@ function edited_initial_file(s::PlanServer, defaults::AbstractDict)
         end
         var = node === nothing ? nothing : get(get(node, "variables", Dict()), segs[end], nothing)
         var === nothing && continue
-        (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = value)
+        (haskey(var, "default") || get(var, "type", "") in ("unknown", "state", "parameter")) && (var["default"] = document_default(value))
     end
     return EarthSciAST.load_string(JSON.json(doc); base_path = dirname(abspath(s.initial_path)))
 end
@@ -387,7 +387,7 @@ end
 
 # The initial state of a build of the cached document with `defaults` as overrides.
 function rebuild_initial(s::PlanServer, defaults::AbstractDict, given)
-    p = Dict{String, Any}(String(n) => v for (n, v) in defaults if haskey(s.initial_flat.parameters, String(n)))
+    p = Dict{String, Any}(String(n) => document_default(v) for (n, v) in defaults if haskey(s.initial_flat.parameters, String(n)))
     # Seed uninitialized states before the build can refuse them. The
     # request's states are applied by serve_run! after the IC evaluation.
     u0 = isempty(s.unset_initial) ? nothing : s.unset_initial
@@ -419,21 +419,13 @@ function validate_serve_initial!(s::PlanServer, u, given)
 end
 
 """
-    serve_run!(s::PlanServer, values::AbstractDict) -> Run
-
-Run the loaded plan once with `values` (variable name => value, a number or
-arrays nested with the first index outermost, as a document's `default`) as
-its variables' defaults (D218): each a state (its initial value), a scalar
-parameter, or an array parameter a derived document reads. The initial state
-is EarthSciAST's with those defaults ([`initial_with_defaults`](@ref)), the
-scalar parameters are the plan's with the values given, and an array
-parameter keeps the value last given, in this run and later ones, as the
-Rust runtime's `ForcingTimeline::set_array_parameter`. The run gives the
-results of the plan with its documents' defaults edited to the same values.
-Throws a `RunFailure` with the recorded diagnostic if integration fails.
+The values of a request (variable name => value), checked against the loaded
+plan and sorted by where they go: the parameter vector `p` of the run; the
+array parameters kept in it, `arrays`, and those held apart, `stored`; the
+states `given`; and, for the initial state, every value the plan's defaults are
+replaced by, as given (`defaults`) and as a list of elements (`buffers`).
 """
-function serve_run!(s::PlanServer, values::AbstractDict)
-    run = s.run
+function read_values(s::PlanServer, values::AbstractDict)
     p = copy(s.p)
     arrays = Dict{String, Tuple{UnitRange{Int}, Vector{Float64}, Any}}()
     stored = Dict{String, Tuple{Vector{Float64}, Any}}()
@@ -451,15 +443,15 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         if haskey(s.dofs, name)
             length(x) == length(s.dofs[name]) ||
                 throw(ConfigError("$name: $(length(x)) values for $(length(s.dofs[name])) elements"))
-            shape == s.pp.layout.extents[name] ||
+            shape === nothing || shape == s.pp.layout.extents[name] ||
                 throw(ConfigError("$name: expected shape $(s.pp.layout.extents[name]), got $shape"))
             given[name] = x
         elseif haskey(s.pindex, name)
             length(x) == 1 || throw(ConfigError("$name: a scalar parameter given $(length(x)) values"))
-            isempty(shape) || throw(ConfigError("$name: expected a scalar, got shape $shape"))
+            shape === nothing || isempty(shape) || throw(ConfigError("$name: expected a scalar, got shape $shape"))
             i = s.pindex[name]
             if x[1] !== s.p[i]
-                resolve_baked_defaults!(s.pp.baked_defaults, s.pp.pending_baked_defaults, run.tspan, name)
+                resolve_baked_defaults!(s.pp.baked_defaults, s.pp.pending_baked_defaults, s.run.tspan, name)
             end
             baked = get(s.pp.baked_defaults, name, nothing)
             (baked === nothing || x[1] === baked) ||
@@ -481,7 +473,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
             r = a === nothing ? increment_range(s.pp.prob.pnames, name, length(x)) : nothing
             (a === nothing ? r === nothing : length(x) != length(a.values)) &&
                 throw(ConfigError("$name: $(length(x)) values for an array parameter of another size"))
-            shape == extents || throw(ConfigError("$name: expected shape $extents, got $shape"))
+            shape === nothing || shape == extents || throw(ConfigError("$name: expected shape $extents, got $shape"))
             if a === nothing
                 p[r] = x
                 arrays[name] = (r, x, deepcopy(value))
@@ -491,8 +483,35 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         end
     end
     defaults = merge(s.array_defaults, Dict{String, Any}(String(k) => v for (k, v) in values))
+    for (name, x) in defaults
+        # Of a file's value only the number of elements is known.
+        x isa FlatValue && x.shape === nothing || continue
+        extents = haskey(s.dofs, name) ? s.pp.layout.extents[name] : get(s.pp.array_extents, name, Int[])
+        defaults[name] = FlatValue(extents, x.values)
+    end
+    return (; p, arrays, stored, given, buffers, defaults)
+end
+
+"""
+    serve_run!(s::PlanServer, values::AbstractDict) -> Run
+
+Run the loaded plan once with `values` (variable name => value, a number or
+arrays nested with the first index outermost, as a document's `default`) as
+its variables' defaults (D218): each a state (its initial value), a scalar
+parameter, or an array parameter a derived document reads. The initial state
+is EarthSciAST's with those defaults ([`initial_with_defaults`](@ref)), the
+scalar parameters are the plan's with the values given, and an array
+parameter keeps the value last given, in this run and later ones, as the
+Rust runtime's `ForcingTimeline::set_array_parameter`. The run gives the
+results of the plan with its documents' defaults edited to the same values.
+Throws a `RunFailure` with the recorded diagnostic if integration fails.
+"""
+function serve_run!(s::PlanServer, values::AbstractDict)
+    run = s.run
+    v = read_values(s, values)
+    (; p, arrays, stored, given) = v
     t0 = time()
-    u = initial_with_defaults(s, defaults, given, buffers)
+    u = initial_with_defaults(s, v.defaults, given, v.buffers)
     s.initial_seconds = time() - t0
     for (name, x) in given
         u[s.dofs[name]] = x
@@ -516,17 +535,7 @@ function serve_run!(s::PlanServer, values::AbstractDict)
         end
         rethrow()
     end
-    if arrays_changed
-        # Stored arrays are outside the band cache's parameter key. Reset
-        # the shared caches and their group-thread entries between runs.
-        for op in Base.values(s.pp.prob.operators)
-            op isa PlannedOperator || continue
-            op.cache.valid = false
-            for cache in op.cache.threads
-                cache.valid = false
-            end
-        end
-    end
+    arrays_changed && forget_arrays!(s.pp)
     # Retain array overrides only after initialization succeeds.
     for (name, (r, x, value)) in arrays
         s.p[r] = x
@@ -540,6 +549,22 @@ function serve_run!(s::PlanServer, values::AbstractDict)
     run.u0 = u
     run.p = p
     return require_run_success(forward!(run))
+end
+
+"""
+Forget what the Jacobian bands keep under the parameters alone: stored arrays
+are outside the band cache's parameter key, so the shared caches and their
+group-thread entries are reset when one changes between runs.
+"""
+function forget_arrays!(pp::PlanProblem)
+    for op in values(pp.prob.operators)
+        op isa PlannedOperator || continue
+        op.cache.valid = false
+        for cache in op.cache.threads
+            cache.valid = false
+        end
+    end
+    return nothing
 end
 
 values_of_held(prob) = [op for op in values(prob.operators) if op isa PlannedOperator && op.held !== nothing]
@@ -569,8 +594,19 @@ function write_states_json(path::AbstractString, run::Run)
     return nothing
 end
 
+# One request of a plan without a lift, started at `t`.
+function serve_values!(s::PlanServer, req, diagnostics, t)
+    serve_run!(s, get(req, "values", Dict{String, Any}()))
+    tr = time() - t
+    json = get(req, "json", nothing)
+    json === nothing || write_states_json(String(json), s.run)
+    ti = s.initial_seconds
+    println(diagnostics, "initial state ", round(ti; digits = 2), " s, run ", round(tr - ti; digits = 2), " s")
+    return nothing
+end
+
 """
-    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing, passes = nothing, pass_summary = false)
+    serve_plan(dir; input = stdin, output = stdout, diagnostics = stderr, threads = 1, model = nothing, cache_root = nothing, url_overrides = Dict(), array_parameters = nothing, passes = nothing, pass_summary = false, workers = 1)
 
 Load the plan in `dir` once and run it once per line of `input` (D218), as
 the Rust runtime's `run_plan --serve`: each line a JSON object `{"values":
@@ -583,6 +619,10 @@ destinations are fixed across requests. `array_parameters`, the names of the
 array parameters the requests set (D265), bakes every other one into the
 documents; a request that sets another is refused, naming it.
 
+The plan of a recorded lift (spec/plan.md §7.8) is run for every cell of the
+lift, `workers` of them at a time ([`serve_cells!`](@ref)), which changes no
+result. Its requests are those of [`cell_request`](@ref).
+
 `passes` is [`plan_problem`](@ref)'s (D249): after the load,
 `diagnostics` gets the switches, whether the run is a
 measuring run, and with `pass_summary = true` the summary of the passes
@@ -591,10 +631,14 @@ measuring run, and with `pass_summary = true` the summary of the passes
 function serve_plan(
         dir::AbstractString; input::IO = stdin, output::IO = stdout, diagnostics::IO = stderr,
         threads::Integer = 1, model = nothing, cache_root = nothing, url_overrides = Dict{String, String}(),
-        array_parameters = nothing, passes = nothing, pass_summary::Bool = false
+        array_parameters = nothing, passes = nothing, pass_summary::Bool = false, workers::Integer = 1
     )
     t0 = time()
-    s = PlanServer(dir; threads, model, cache_root, url_overrides, array_parameters, passes)
+    options = (; threads, model, cache_root, url_overrides, array_parameters, passes)
+    lifted = haskey(JSON.parsefile(joinpath(dir, "plan.json")), "lifts")
+    lifted || workers == 1 || throw(ConfigError("workers = $workers: they share the cells of a recorded lift (spec/plan.md §7.8), and the plan has none"))
+    lift = lifted ? LiftedServer(dir; workers, options...) : nothing
+    s = lifted ? lift.cell : PlanServer(dir; options...)
     println(diagnostics, "load ", round(time() - t0; digits = 2), " s")
     report_passes(diagnostics, s.pp; summary = pass_summary)
     flush(diagnostics)
@@ -604,12 +648,12 @@ function serve_plan(
         answer = try
             req = JSON.parse(line)
             req isa AbstractDict || throw(ConfigError("request: not a JSON object"))
-            serve_run!(s, get(req, "values", Dict{String, Any}()))
-            tr = time() - t
-            json = get(req, "json", nothing)
-            json === nothing || write_states_json(String(json), s.run)
-            ti = s.initial_seconds
-            println(diagnostics, "initial state ", round(ti; digits = 2), " s, run ", round(tr - ti; digits = 2), " s")
+            if lifted
+                counts = serve_cells_json!(lift, req)
+                println(diagnostics, "run ", round(time() - t; digits = 2), " s, ", join(("$k $v" for (k, v) in pairs(counts)), ", "))
+            else
+                serve_values!(s, req, diagnostics, t)
+            end
             OrderedDict("ok" => true, "seconds" => time() - t)
         catch e
             e isa InterruptException && rethrow()

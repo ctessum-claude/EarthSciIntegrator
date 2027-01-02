@@ -494,6 +494,8 @@ The third case runs in **steps** that the plan lists for each document of the ho
 - The array inputs of a document are formed in one place in the runtime, and the steps run there. Every kind of read (a stage, a frozen operator, a held input, a map) thus goes the same way.
 - The derivative of such a value with respect to the host's state crosses the lift twice and is in neither plan, so a node that needs it is refused.
 
+**The Julia runtime** runs the plan of a cell as it stands, for one cell at a time in each worker. Between steps it keeps only what tells one cell from another, so memory grows with the cells by that record and with the workers by the working arrays of one run. A cell that fails is reported by its index, and the lowest failing cell is the one named, whatever the number of workers. A host is not taken yet.
+
 ## 8. Mixed precision, including float16
 
 Partly. Low precision is safe where its errors are self-correcting (linear algebra inside iterations, preconditioners, stored tables). It is not safe for the state. Adopted as D18, which amends D13 with precision **roles** per leaf, and qualified by D29:

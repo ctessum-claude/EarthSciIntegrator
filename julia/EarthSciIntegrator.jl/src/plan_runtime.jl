@@ -3057,9 +3057,10 @@ const PLAN_ENTRIES = (
 
 """
 Refuses a plan of another spec version, then one with a top-level entry this
-runtime does not know, naming the first in code-point order.
+runtime does not know, naming the first in code-point order. The plan of a
+recorded lift is one cell's, which only a run of the lift (`lifted`) takes.
 """
-function check_plan_entries(plan)
+function check_plan_entries(plan; lifted::Bool = false)
     plan isa AbstractDict || throw(ConfigError("plan.json is not a JSON object"))
     version = VersionNumber(get(plan, "esm_integrator", "0"))
     (version == SPEC_VERSION || (version == LIFTS_VERSION && haskey(plan, "lifts"))) ||
@@ -3067,8 +3068,8 @@ function check_plan_entries(plan)
     unknown = sort!([String(k) for k in keys(plan) if !(k in PLAN_ENTRIES)])
     isempty(unknown) ||
         throw(ConfigError("plan_entry_unknown: plan.json has the top-level entry `$(first(unknown))`, which this runtime does not know"))
-    haskey(plan, "lifts") &&
-        throw(UnsupportedError("the plan holds one cell of a recorded lift (spec/plan.md §7.8), which this runtime does not run yet (EarthSciML/EarthSciIntegrator#377); the written form (`lifts: \"written\"`) runs"))
+    haskey(plan, "lifts") && !lifted &&
+        throw(UnsupportedError("the plan holds one cell of a recorded lift (spec/plan.md §7.8): run it for the cells of the lift with `serve_plan`"))
     return nothing
 end
 
@@ -3116,9 +3117,9 @@ not built by, and a pass of the planner (`kept_observeds`), which the run
 config switches ([`pass_switches`](@ref)). [`pass_builds`](@ref) gives each
 build's pass records.
 """
-function plan_problem(dir::AbstractString; kwargs...)
+function plan_problem(dir::AbstractString; lifted::Bool = false, kwargs...)
     plan = JSON.parsefile(joinpath(dir, "plan.json"))
-    check_plan_entries(plan)
+    check_plan_entries(plan; lifted)
     # The plan's kept observeds (spec/plan.md §6.12): every document bound
     # while the plan loads reads them from one evaluator.
     kv = haskey(plan, "kept") ? KeptValues(plan["kept"]) : nothing
@@ -4613,9 +4614,9 @@ evaluate their operators over the whole state instead of their lane programs
 function build_plan_run(
         dir::AbstractString; saveat = nothing, tspan = nothing, cache = nothing, model = nothing,
         cache_root = nothing, url_overrides = Dict{String, String}(), threads::Integer = 1, whole_state::Bool = false,
-        eager_jacobians::Bool = false, adjoint = nothing, array_parameters = false, passes = nothing, initial_fill = NaN
+        eager_jacobians::Bool = false, adjoint = nothing, array_parameters = false, passes = nothing, initial_fill = NaN, lifted::Bool = false
     )
-    pp = plan_problem(dir; cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint, array_parameters, passes, initial_fill)
+    pp = plan_problem(dir; lifted, cache, model, cache_root, url_overrides, threads, eager_jacobians, adjoint, array_parameters, passes, initial_fill)
     prob, plan = pp.prob, pp.plan
     # Restart files (spec/run-config.md §7.3, D198) are written and read by
     # the Rust runtime only, so far.
@@ -4628,7 +4629,9 @@ function build_plan_run(
         throw(ConfigError("run interval $(tspan) differs from the plan's time $(prob.tspan): the plan is stale (spec/plan.md §3)"))
     end
     config = Dict{String, Any}(
-        "esm_integrator" => plan["esm_integrator"], "schedule" => plan["schedule"], "step" => plan["step"]
+        # A recorded lift's plan has a version of its own (§7.8), and the
+        # cell's schedule in it is any other plan's.
+        "esm_integrator" => lifted ? string(SPEC_VERSION) : plan["esm_integrator"], "schedule" => plan["schedule"], "step" => plan["step"]
     )
     # build_run makes the forcing epochs' starts tstops (§8.4.3).
     adjoint = plan_adjoint(plan, adjoint)

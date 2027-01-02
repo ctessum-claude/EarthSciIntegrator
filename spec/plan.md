@@ -1028,6 +1028,8 @@ The host is planned and run once, over the whole field: a run holds its state an
 - The cells of a chunk meet where a solve or a grouped subcycle starts, whose blocks and groups are independent. The nodes between two of these run for one cell after another: a document keeps what it computed from a cell's parameters until it is called for another cell, so meeting at every node would compute it again for each.
 - The run holds one state and one parameter vector per cell. Cells whose plan values are equal share them, and each output is handed to the caller when it is made. `run_plan --cells-json` writes it so, one line of JSON per cell and output time, because one document with the whole field takes several times the memory of the run.
 
+**In the Julia runtime** `serve_plan` runs a lifted plan without a host, in the request forms of the Rust runtime's `run_plan --serve`. Its workers (`workers`, one unless set), each a task, take the cells through a macro step one at a time, and all cells finish a step before the next begins. Each worker holds a run of the cell's plan of its own, and the compiled documents are shared. Between two steps a cell is its state, its parameters, the values its solves start from, and what the schedule keeps: the step control and held tendencies of its leaves and of the groups of its subcycles, and when its `every` nodes last ran. The number of workers changes no result.
+
 **A limit: a method is chosen once for all cells.** Where the run config leaves a choice to the planner (a method `"auto"`), the planner makes it from the parameters' `default`s, not from the values any cell receives, and every cell is run with it. A cell whose values would have led to another choice does not get that choice.
 
 **Not yet taken.** Each of these is refused with `unsupported_lift`, at the pointer given. The unit that removes a line is a sub-issue of EarthSciML/EarthSciIntegrator#264.
@@ -1055,7 +1057,7 @@ The host is planned and run once, over the whole field: a run holds its state an
 | Components lifted over different lists of axes | `/model` | no unit yet |
 | `backend` `"xla_step"` | `/backend` | a later unit |
 | `adjoint` | `/adjoint` | no unit yet |
-| Any recorded lift, in the Julia planner and runtime | `/lifts` | L6 (#377) |
+| Any recorded lift in the Julia planner; a host, or `output`, in the Julia runtime | `/lifts` | L6 (#377) |
 
 A model that mounts no component with `lift_over` has no lift to record and is refused with the same code, at `/lifts`. The run-config pointers are checked before the model is loaded, in the order `/adjoint`, `/backend`, `/restart`, `/step/limits`.
 

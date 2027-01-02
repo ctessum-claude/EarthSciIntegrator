@@ -1187,6 +1187,10 @@ function run_arrays(run::Run)
     return RunArrays(_next_param_id(), last_changeable)
 end
 
+"""The state at `tb` from `u` at `ta`: the macro step `k`, in the scope of its parameter vector."""
+advance_root!(run::Run, mode, k, u, ta, tb, sample = nothing) =
+    advance_node!(run, ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample), run.root, u, ta, tb)
+
 function _forward_run!(run::Run, checkpoints, io, keep_history)
     streams = open_streams(run.planned_output, run.tspan[1])
     stream_only = run.planned_output !== nothing && run.planned_output.stream_only
@@ -1276,8 +1280,7 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
                     reason = run.reasons[k + 1]
                 end
                 if lead == 0
-                    ctx = ExecCtx(k, tb - ta, Dict{String, Int}(), mode, nothing, sample)
-                    u = advance_node!(run, ctx, run.root, u, ta, tb)
+                    u = advance_root!(run, mode, k, u, ta, tb, sample)
                 else
                     ctx.Δmacro = tb - ta
                     u = advance_sequence!(run, ctx, run.root, (lead + 1):length(run.root.children), history, u, ta, tb)

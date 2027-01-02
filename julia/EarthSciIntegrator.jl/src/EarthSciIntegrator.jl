@@ -174,6 +174,7 @@ include("group_trials.jl")
 include("handed_runtime.jl")
 include("serve.jl")
 include("lifted.jl")
+include("lifted_run.jl")
 
 """
     odefunction(ops::OperatorSum; inplace=true)
