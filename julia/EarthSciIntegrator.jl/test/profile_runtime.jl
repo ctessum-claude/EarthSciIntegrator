@@ -168,10 +168,38 @@ end
     profile_write_json(file, r)
     @test JSON.parsefile(file)["solves"][1]["iterations"] == 9
 
+    # Outside a group a solve that converges per block evaluates its whole
+    # domain while every block needs the values, then the cells of the blocks
+    # that still do (spec/methods.md §15.2). The bits are those of whole evaluations throughout.
+    @testset "section_blocks outside a group: $case" for case in ("newton_block", "ptc_block")
+        batch = PR.SOLVE_BATCH_CELLS[]
+        try
+            PR.SOLVE_BATCH_CELLS[] = 0
+            whole, every = _profiled_case("section_blocks", case)
+            @test all(d -> d["at"] == "domain", every["documents"])
+            for n in (1, 2, 32)
+                PR.SOLVE_BATCH_CELLS[] = n
+                run, r = _profiled_case("section_blocks", case)
+                @test reinterpret(UInt64, run.u) == reinterpret(UInt64, whole.u)
+                @test r["solves"] == every["solves"]
+                solve = only(r["solves"])
+                rows(kind) = Dict(d["at"] => d for d in r["documents"] if occursin(kind, d["document"]))
+                jac, res = rows("jacobian"), rows("residual")
+                blocks = length(only(values(run.prob.algebraic)).blocks)
+                @test jac["domain"]["evaluations"] + jac["cells"]["evaluations"] == solve["jacobians"]
+                @test blocks * jac["domain"]["evaluations"] + jac["cells"]["served"] == solve["blocks_iterated"]
+                @test jac["cells"]["served"] < blocks * jac["cells"]["evaluations"]
+                @test res["cells"]["served"] < blocks * res["cells"]["evaluations"]
+            end
+        finally
+            PR.SOLVE_BATCH_CELLS[] = batch
+        end
+    end
+
     # A group's solve that converges per block evaluates its documents at the
     # cells of the blocks that need them (D256): the Jacobian where it is
     # refreshed, the residual where the unknowns moved. The bits are
-    # the ungrouped solve's, which evaluates the whole domain.
+    # the ungrouped solve's.
     @testset "section_blocks grouped by cell: $case" for case in ("newton_block", "ptc_block", "chord")
         chord = case == "chord"
         fixture = chord ? "newton_block" : case

@@ -924,7 +924,9 @@ its blocks (D256): the cell axes `sets`, each block's cell (a column of
 a subcycle share. `reads` and `entries` hold, per block and found on first
 use under `lock`, the state slots each document's program reads at the
 block's cell and the block's Jacobian entries `(output slot, row, column)`,
-the row and column as positions among the unknowns.
+the row and column as positions among the unknowns. `rhs` and `jac` take one
+cell at a time; `batched` holds the two programs that take several, by their
+number ([`SOLVE_BATCH_CELLS`](@ref)), each built at its first use.
 """
 struct BlockCells
     sets::Vector{String}
@@ -933,12 +935,13 @@ struct BlockCells
     jac::Any                         # a SharedCellProgram
     reads::NTuple{2, Vector{Union{Nothing, Vector{Tuple{Int, Int}}}}}
     entries::Vector{Union{Nothing, Vector{NTuple{3, Int}}}}
+    batched::Dict{Int, NTuple{2, Any}}
     lock::ReentrantLock
 end
 function BlockCells(sets, cells, rhs, jac)
     n = size(cells, 2)
     none() = Union{Nothing, Vector{Tuple{Int, Int}}}[nothing for _ in 1:n]
-    return BlockCells(sets, cells, rhs, jac, (none(), none()), Union{Nothing, Vector{NTuple{3, Int}}}[nothing for _ in 1:n], ReentrantLock())
+    return BlockCells(sets, cells, rhs, jac, (none(), none()), Union{Nothing, Vector{NTuple{3, Int}}}[nothing for _ in 1:n], Dict{Int, NTuple{2, Any}}(), ReentrantLock())
 end
 
 """The evaluation at the cells of the blocks `sel` alone (positions into `bc`), sharing the programs."""
@@ -946,24 +949,60 @@ restrict_block_cells(::Nothing, sel) = nothing
 restrict_block_cells(bc::BlockCells, sel) = BlockCells(bc.sets, bc.cells[:, sel], bc.rhs, bc.jac)
 
 """
-The solve's [`BlockCells`](@ref) when an evaluation at the state `u` and the
-parameters `p` can use it, else `nothing`: inside a group that owns its state,
-on Float64 values. Outside a group the documents are evaluated over the whole
-domain.
+The most blocks one call evaluates in a solve outside a group
+(spec/methods.md §15.2). It never changes a value: a block's results do not
+depend on the blocks it is evaluated with. With 0 such a solve evaluates its
+whole domain every time.
 """
-function usable_block_cells(info::AlgebraicInfo, ops, u, p)
-    bc = info.block_cells
-    (bc === nothing || length(ops) != 1 || !_state_owned(u) || eltype(p) !== Float64) && return nothing
-    get(task_local_storage(), :esi_group_cells, nothing) === nothing && return nothing
-    return bc::BlockCells
+const SOLVE_BATCH_CELLS = Ref(32)
+
+"""
+    SolveCells
+
+The evaluation of one solve at the cells of its blocks: the
+[`BlockCells`](@ref), the cell programs of the residual and the Jacobian it
+calls, and `x`, its own copy of the model state, in which each evaluation
+sets the unknowns; `nothing` in a group that owns its state.
+"""
+struct SolveCells
+    bc::BlockCells
+    programs::NTuple{2, Any}         # each a SharedCellProgram
+    x::Union{Nothing, Vector{Float64}}
 end
+
+"""
+The [`SolveCells`](@ref) of a solve at the state `u` and the parameters `p`,
+or `nothing` when it evaluates its whole domain: its documents have no
+evaluation at cells or run on several threads, or the values are not Float64.
+"""
+function solve_cells(info::AlgebraicInfo, ops, u, p)
+    bc = info.block_cells
+    (bc === nothing || length(ops) != 1 || !(u isa Vector{Float64}) || eltype(p) !== Float64) && return nothing
+    if _state_owned(u)
+        get(task_local_storage(), :esi_group_cells, nothing) === nothing && return nothing
+        return SolveCells(bc, (bc.rhs, bc.jac), nothing)
+    end
+    op, n = only(ops)::PlannedOperator, SOLVE_BATCH_CELLS[]
+    (n == 0 || op.rhs.threads > 1 || op.jac.threads > 1) && return nothing
+    programs = lock(bc.lock) do
+        get!(bc.batched, n) do
+            map((op.rhs, op.jac)) do d
+                SharedCellProgram(EarthSciAST.cell_program(d.prog, bc.sets; chunk = n), Any[], ReentrantLock())
+            end
+        end
+    end
+    return SolveCells(bc, programs, copy(u))
+end
+
+# Outside a group an evaluation that every block needs is the whole one.
+_whole_solve(c::SolveCells, sel) = c.x !== nothing && length(sel) == size(c.bc.cells, 2)
 
 # `f` of the output of the document `d` (`which`: 1 the residual, 2 the
 # Jacobian) at the state `x`, evaluated at the cells of the blocks `sel` only.
-function _evaluate_blocks(f, bc::BlockCells, op::PlannedOperator, which::Int, sel::Vector{Int}, x, p, t)
-    d = which == 1 ? op.rhs : op.jac
+function _evaluate_blocks(f, c::SolveCells, op::PlannedOperator, which::Int, sel::Vector{Int}, x, p, t)
+    bc, d = c.bc, which == 1 ? op.rhs : op.jac
     reads = bc.reads[which]
-    shared = which == 1 ? bc.rhs : bc.jac
+    shared = c.programs[which]
     lock(bc.lock) do
         for b in sel
             if reads[b] === nothing
@@ -984,16 +1023,17 @@ end
 blocks whose unknowns differ from the invocation's last evaluation; the other
 blocks keep its values (D256, D245).
 """
-function eval_block_residual!(E::SolveEvals, bc::BlockCells, blocks, ops, dofs, u, z, p, t)
+function eval_block_residual!(E::SolveEvals, c::SolveCells, blocks, ops, dofs, u, z, p, t)
     lastz, lastg = E.z, E.g
     known = lastz !== nothing && lastg !== nothing
     g = known ? copy(lastg) : zeros(length(z))
     sel = known ? _changed_blocks(blocks, lastz, z) : collect(eachindex(blocks))
     isempty(sel) && return g
+    _whole_solve(c, sel) && return eval_residual!(E, ops, dofs, u, z, p, t)
     op = only(ops)::PlannedOperator
     perm = op.rhs.perm
-    with_z(u, dofs, z) do x
-        _evaluate_blocks(bc, op, 1, sel, x, p, t) do du
+    with_z(u, dofs, z; scratch = c.x) do x
+        _evaluate_blocks(c, op, 1, sel, x, p, t) do du
             _block_residuals!(g, du, blocks, sel, perm, dofs)
         end
     end
@@ -1012,8 +1052,9 @@ function _block_residuals!(g, du, blocks, sel, perm, dofs)
 end
 
 """The entries of [`residual_jacobian`](@ref) in the rows of the blocks `sel`, evaluated at their cells only (D256)."""
-function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t; any_order = false)
-    op = only(ops)::PlannedOperator
+function block_residual_jacobian(c::SolveCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t; any_order = false)
+    _whole_solve(c, sel) && return residual_jacobian(ops, dofs, u, z, p, t)
+    bc, op = c.bc, only(ops)::PlannedOperator
     J = EntryJacobian(Dict{Int, Int}(), Dict{Tuple{Int, Int}, Float64}())
     entries = lock(bc.lock) do
         map(sel) do b
@@ -1028,8 +1069,8 @@ function block_residual_jacobian(bc::BlockCells, blocks, sel::Vector{Int}, ops, 
         end
     end
     any_order && sizehint!(J.A, sum(length, entries; init = 0))
-    with_z(u, dofs, z) do x
-        _evaluate_blocks(bc, op, 2, sel, x, p, t) do du
+    with_z(u, dofs, z; scratch = c.x) do x
+        _evaluate_blocks(c, op, 2, sel, x, p, t) do du
             for e in entries, (s, r, c) in e
                 add_entry_at_position!(J, r, c, du[s])
             end
@@ -1622,7 +1663,7 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
     # the last one takes its values (D245).
     # D256: only the blocks whose unknowns changed are evaluated, when the
     # documents have an evaluation at the blocks' cells.
-    bc = converges_per_block(m) && info.independent ? usable_block_cells(info, ops, u, p) : nothing
+    bc = converges_per_block(m) && info.independent ? solve_cells(info, ops, u, p) : nothing
     G(z) = _scaled_residual(
         bc === nothing ? eval_residual!(evals, ops, dofs, u, z, p, t) :
             eval_block_residual!(evals, bc, info.blocks, ops, dofs, u, z, p, t), d
