@@ -403,7 +403,7 @@ impl ActiveGroupLocate<'_> {
         }
         let scope = match (&self.held, crate::planned::cell_scope_sets()) {
             (Some(h), Some(sets)) if self.at_cells => {
-                crate::planned::CellScope::enter(sets, h.cells.clone())
+                crate::planned::CellScope::enter_at(sets, h.cells.clone())
             }
             _ => crate::planned::whole_domain(),
         };
@@ -9230,7 +9230,7 @@ mod tests {
             of: vec![0],
         };
         let held = Arc::new(crate::algebraic::HeldElements {
-            cells: Arc::from([2]),
+            cells: [2].into_iter().collect(),
             sizes: vec![6, 6],
             elements: vec![vec![3, 4], vec![2, 3, 4]],
         });

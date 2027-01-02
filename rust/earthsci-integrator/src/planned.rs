@@ -2539,10 +2539,62 @@ pub(crate) fn profile_name(path: &str) -> String {
 
 /// A [`CellScope`]'s sets and its cells' 1-based indices on them (`[D, n]`,
 /// column-major).
-type Scope = (Arc<[String]>, Arc<[i32]>);
+type Scope = (Arc<[String]>, Cells);
 
 /// A resolved cell program and the cells it will evaluate.
-type ResolvedScope = (Arc<ScopeCells>, Arc<[i32]>);
+type ResolvedScope = (Arc<ScopeCells>, Cells);
+
+/// A list of cells an evaluation is over, shared by what reads it: one that
+/// stays as it is, as a group's, or one its owner fills again with other cells
+/// once nothing else holds it ([`refill_cells`]).
+#[derive(Clone, Debug)]
+pub enum Cells {
+    Fixed(Arc<[i32]>),
+    Refilled(Arc<Vec<i32>>),
+}
+
+impl std::ops::Deref for Cells {
+    type Target = [i32];
+    fn deref(&self) -> &[i32] {
+        match self {
+            Cells::Fixed(c) => c,
+            Cells::Refilled(c) => c,
+        }
+    }
+}
+
+impl PartialEq for Cells {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(&self[..], &other[..]) || self[..] == other[..]
+    }
+}
+
+impl Eq for Cells {}
+
+impl std::hash::Hash for Cells {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self[..].hash(state)
+    }
+}
+
+impl FromIterator<i32> for Cells {
+    fn from_iter<I: IntoIterator<Item = i32>>(cells: I) -> Self {
+        Cells::Fixed(cells.into_iter().collect())
+    }
+}
+
+/// Fills `list` with `cells`, in its own memory unless something still holds
+/// what it had, which then keeps it.
+pub(crate) fn refill_cells(list: &mut Arc<Vec<i32>>, cells: impl Iterator<Item = i32>) -> Cells {
+    match Arc::get_mut(list) {
+        Some(own) => {
+            own.clear();
+            own.extend(cells);
+        }
+        None => *list = Arc::new(cells.collect()),
+    }
+    Cells::Refilled(Arc::clone(list))
+}
 
 /// A document's evaluations at cells, by cell sets; for sets it has no cell
 /// program over, why.
@@ -2648,6 +2700,11 @@ impl CellScope {
     /// column-major) of the sets `sets`; an empty `sets` leaves the
     /// documents evaluated over the whole domain.
     pub fn enter(sets: Arc<[String]>, cells: Arc<[i32]>) -> CellScope {
+        Self::enter_at(sets, Cells::Fixed(cells))
+    }
+
+    /// [`CellScope::enter`] with cells already listed.
+    pub(crate) fn enter_at(sets: Arc<[String]>, cells: Cells) -> CellScope {
         let next = (!sets.is_empty()).then_some((sets, cells));
         CellScope {
             prev: CELL_SCOPE.with(|c| std::mem::replace(&mut *c.borrow_mut(), next)),
@@ -3039,7 +3096,7 @@ impl HeldState {
         }
         let scope = group.and_then(|g| g.scope.clone());
         let _scope = match &scope {
-            Some((sc, cells)) => CellScope::enter(Arc::clone(&sc.sets), Arc::clone(cells)),
+            Some((sc, cells)) => CellScope::enter_at(Arc::clone(&sc.sets), cells.clone()),
             None => whole_domain(),
         };
         let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
@@ -3693,7 +3750,7 @@ impl Document {
     ) -> Result<R, String> {
         let g = match &scoped {
             Some((sc, cells)) => {
-                let again = || Some((Arc::clone(sc), Arc::clone(cells)));
+                let again = || Some((Arc::clone(sc), cells.clone()));
                 let alone = |out: &mut dyn FnMut(&[f64])| {
                     self.eval_with_scope_inner(u, p, t, again(), |du: &[f64]| out(du))
                 };
@@ -4633,7 +4690,7 @@ struct HeldScope {
     /// Per held input, the cell of each element; `None` when it lacks a set.
     cells: Vec<Option<Vec<Vec<i32>>>>,
     /// By the group's cells.
-    groups: std::sync::RwLock<HashMap<Arc<[i32]>, Arc<GroupReads>>>,
+    groups: std::sync::RwLock<HashMap<Cells, Arc<GroupReads>>>,
 }
 
 /// The elements a group's documents read of each held input, and the
@@ -4646,7 +4703,7 @@ struct GroupReads {
 
 impl HeldScope {
     /// The reads of the group at `cells`.
-    fn group(&self, held: &HeldState, cells: &Arc<[i32]>) -> Arc<GroupReads> {
+    fn group(&self, held: &HeldState, cells: &Cells) -> Arc<GroupReads> {
         if let Some(g) = self.groups.read().expect("held reads").get(cells) {
             return Arc::clone(g);
         }
@@ -4684,21 +4741,17 @@ impl HeldScope {
             scope,
         });
         let mut groups = self.groups.write().expect("held reads");
-        Arc::clone(groups.entry(Arc::clone(cells)).or_insert(g))
+        Arc::clone(groups.entry(cells.clone()).or_insert(g))
     }
 }
 
 /// The cells `cells` over `d` sets and those of `more` not among them.
-fn with_cells<'a>(
-    cells: &Arc<[i32]>,
-    d: usize,
-    more: impl IntoIterator<Item = &'a [i32]>,
-) -> Arc<[i32]> {
+fn with_cells<'a>(cells: &Cells, d: usize, more: impl IntoIterator<Item = &'a [i32]>) -> Cells {
     let own: HashSet<&[i32]> = cells.chunks_exact(d).collect();
     let more: std::collections::BTreeSet<&[i32]> =
         more.into_iter().filter(|c| !own.contains(c)).collect();
     if more.is_empty() {
-        return Arc::clone(cells);
+        return cells.clone();
     }
     let more = more.into_iter().flatten();
     cells.iter().chain(more).copied().collect()

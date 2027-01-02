@@ -454,7 +454,7 @@ pub enum RegimeReads {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldElements {
     /// The scope's cells these are the elements of.
-    pub cells: Arc<[i32]>,
+    pub cells: crate::planned::Cells,
     /// Each frozen observed's number of elements over the whole domain.
     pub sizes: Vec<usize>,
     /// Per frozen observed, the elements held, ascending.
@@ -2349,7 +2349,7 @@ struct DirectBlocks {
 /// the frozen observeds used here, which they depend on and nothing else.
 struct KeptRelaxSlots {
     options: Arc<RelaxOpts>,
-    cells: Option<Arc<[i32]>>,
+    cells: Option<crate::planned::Cells>,
     sizes: Vec<usize>,
     slots: Arc<RelaxSlots>,
 }
@@ -2405,7 +2405,7 @@ impl SolveEntries {
         let same = |k: &&KeptRelaxSlots| {
             let cells = match (&k.cells, held) {
                 (None, None) => true,
-                (Some(a), Some(h)) => Arc::ptr_eq(a, &h.cells) || a == &h.cells,
+                (Some(a), Some(h)) => a == &h.cells,
                 _ => false,
             };
             cells && k.sizes == sizes && Arc::ptr_eq(&k.options, rx)
@@ -2417,7 +2417,7 @@ impl SolveEntries {
         let slots = Arc::new(build()?);
         *kept = Some(KeptRelaxSlots {
             options: rx.clone(),
-            cells: held.map(|h| Arc::clone(&h.cells)),
+            cells: held.map(|h| h.cells.clone()),
             sizes: sizes.to_vec(),
             slots: Arc::clone(&slots),
         });
@@ -4199,7 +4199,7 @@ struct NewtonWork {
     /// Per block, the Jacobian a chord keeps.
     kept_blocks: Vec<EntryList>,
     /// The cells of an evaluation at some blocks.
-    cells: ScopeCells,
+    cells: Arc<Vec<i32>>,
     /// Per block, its rows of a Jacobian formed for the subcycle's chord.
     rows: Vec<EntryList>,
     /// The linear system: the rows held, the right-hand side, the shifts,
@@ -4232,39 +4232,6 @@ struct NewtonWork {
 }
 
 impl Refilled for Box<NewtonWork> {}
-
-/// Keep a few recurring selection lengths. Keeping every length could
-/// retain a quadratic number of indices as blocks converge independently.
-#[derive(Default)]
-struct ScopeCells {
-    flat: Vec<i32>,
-    shared: Vec<Arc<[i32]>>,
-}
-
-impl ScopeCells {
-    const LIMIT: usize = 4;
-
-    fn of(&mut self, cells: impl Iterator<Item = i32>) -> Arc<[i32]> {
-        refill(&mut self.flat, cells);
-        let flat = &self.flat[..];
-        let at = self.shared.iter().position(|c| c.len() == flat.len());
-        let at = at.unwrap_or_else(|| {
-            if self.shared.len() == Self::LIMIT {
-                self.shared.remove(0);
-            }
-            self.shared.push(Arc::from(flat));
-            self.shared.len() - 1
-        });
-        let kept = &mut self.shared[at];
-        if kept[..] != *flat {
-            match Arc::get_mut(kept) {
-                Some(own) => own.copy_from_slice(flat),
-                None => *kept = Arc::from(flat),
-            }
-        }
-        Arc::clone(kept)
-    }
-}
 
 /// Puts a step that was found into `s`, and says whether one was.
 fn taken_into(s: &mut Vec<f64>, step: Option<Vec<f64>>) -> bool {
@@ -4465,7 +4432,7 @@ fn attempt<T: Scalar>(
     // evaluates every block and keeps the selected ones gives the same
     // iterates.
     let scope = |mask: &dyn Fn(usize) -> bool,
-                 cells: &mut ScopeCells|
+                 cells: &mut Arc<Vec<i32>>|
      -> Option<crate::planned::CellScope> {
         let bc = bl.block_cells.filter(|_| blockwise)?;
         if r.team.is_some()
@@ -4476,8 +4443,10 @@ fn attempt<T: Scalar>(
             return None;
         }
         let of_blocks = (0..ng).filter(|&b| mask(b));
-        let flat = cells.of(of_blocks.flat_map(|b| bc.cells[b].iter().copied()));
-        Some(crate::planned::CellScope::enter(Arc::clone(&bc.sets), flat))
+        let of_blocks = of_blocks.flat_map(|b| bc.cells[b].iter().copied());
+        let at = crate::planned::refill_cells(cells, of_blocks);
+        let sets = Arc::clone(&bc.sets);
+        Some(crate::planned::CellScope::enter_at(sets, at))
     };
     // The unscaled G at `zz` on the blocks `mask` selects; its other
     // entries are unspecified. An evaluation at some cells is not kept
@@ -4485,7 +4454,7 @@ fn attempt<T: Scalar>(
     let g_at = |ev: &mut Evals,
                 zz: &[f64],
                 mask: &dyn Fn(usize) -> bool,
-                cells: &mut ScopeCells,
+                cells: &mut Arc<Vec<i32>>,
                 out: &mut Vec<f64>| match scope(mask, cells) {
         Some(sc) => {
             r.g_into(zz, p, out);
@@ -7027,7 +6996,7 @@ mod rel_norm_tests {
     fn grouped_l1_by_reuses_buckets_in_global_slice_order() {
         let entries = SolveEntries::new(0);
         let held = Arc::new(HeldElements {
-            cells: Arc::from([1]),
+            cells: [1].into_iter().collect(),
             sizes: vec![16],
             // Global slices (3, 0, 2, 3), with slice 1 unoccupied.
             elements: vec![vec![6, 9, 12, 15]],
@@ -7454,7 +7423,7 @@ mod relax_cell_tests {
         };
         let names = ["a".into(), "b".into()];
         let mut held = HeldElements {
-            cells: vec![0, 1].into(),
+            cells: [0, 1].into_iter().collect(),
             sizes: vec![2, 2],
             elements: vec![vec![0, 1]; 2],
         };
@@ -7469,13 +7438,13 @@ mod relax_cell_tests {
         };
         let first = resolve(&rx, &held);
         assert_eq!(first.cap, [Some((0, 1))]);
-        held.cells = vec![0, 1].into();
+        held.cells = [0, 1].into_iter().collect();
         assert!(Arc::ptr_eq(&first, &resolve(&rx, &held)));
         Arc::make_mut(&mut rx)
             .capacity
             .insert("z".into(), "b".into());
         assert_eq!(resolve(&rx, &held).cap, [Some((1, 1))]);
-        held.cells = vec![1].into();
+        held.cells = [1].into_iter().collect();
         held.elements = vec![vec![1]; 2];
         assert_eq!(resolve(&rx, &held).cap, [Some((1, 0))]);
         held.sizes[1] = 3;
@@ -8013,7 +7982,7 @@ mod held_references {
     #[should_panic(expected = "outside the solve's group")]
     fn an_element_outside_the_group_is_refused() {
         let held = HeldElements {
-            cells: Arc::from([2]),
+            cells: [2].into_iter().collect(),
             sizes: vec![3],
             elements: vec![vec![1]],
         };
@@ -8034,14 +8003,18 @@ mod kept_buffers {
     use super::*;
 
     #[test]
-    fn varying_selection_lengths_keep_bounded_cell_storage() {
-        let mut cells = ScopeCells::default();
-        let held = cells.of(0..1);
-        for n in 2..=64 {
-            assert!(cells.of(0..n).iter().copied().eq(0..n));
-            assert!(cells.shared.len() <= ScopeCells::LIMIT);
+    fn selections_of_any_length_take_one_list() {
+        let fill = crate::planned::refill_cells;
+        let mut list = Arc::default();
+        let whole = fill(&mut list, 0..64).as_ptr();
+        for n in (1..64).chain((1..64).rev()) {
+            let cells = fill(&mut list, 0..n);
+            assert!(cells.iter().copied().eq(0..n) && cells.as_ptr() == whole);
         }
-        assert_eq!(&*held, &[0]);
+        // One that is still read keeps its cells.
+        let held = fill(&mut list, 0..1);
+        let other = fill(&mut list, 5..8);
+        assert_eq!((&held[..], &other[..]), (&[0][..], &[5, 6, 7][..]));
     }
 
     #[test]
