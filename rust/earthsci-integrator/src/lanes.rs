@@ -16,6 +16,9 @@
 //! `shard` a unit's cells step together and are evaluated `capacity` at a
 //! time; a remainder is padded by the program (rule 2).
 
+mod kept_calls;
+pub(crate) use kept_calls::{CallParts, KeptCalls};
+
 use crate::forcing::ForcingTimeline;
 use crate::operator::MatrixStorage;
 use crate::planned::{Document, PlannedOperator};
@@ -1087,10 +1090,10 @@ impl LaneDoc {
 
     /// Gives each lane of `own` the gathered inputs `from`, one per lane. A
     /// lane that holds its own already is left.
-    fn copy_own(
+    fn copy_own<'l>(
         &self,
         own: &mut OwnInputs,
-        from: &[&OwnLane],
+        from: impl Iterator<Item = &'l OwnLane> + Clone,
     ) -> Result<(), earthsci_ast::RhsError> {
         // The arrays all lanes read are those of the last call's macro step
         // until they change; then every lane is copied again.
@@ -1098,7 +1101,7 @@ impl LaneDoc {
             if fresh {
                 *own = self.own_inputs();
             }
-            let copied = from.iter().enumerate().try_for_each(|(l, f)| {
+            let copied = from.clone().enumerate().try_for_each(|(l, f)| {
                 if own.held[l] != f.id {
                     (self.lanes).copy_lane_inputs(&mut own.values, l, &f.of, f.lane)?;
                     own.held[l] = f.id;
@@ -1763,6 +1766,8 @@ pub(crate) struct CellLanes {
     /// The lanes that hold some of the document's parameters
     /// ([`CellLanes::holding`]), by their places.
     holding: Mutex<Vec<HoldingLanes>>,
+    /// What calls that keep their lanes work in ([`CellLanes::keep`]).
+    kept: Mutex<Vec<kept_calls::KeptBuffers>>,
 }
 
 /// The places of the parameters some lanes hold, and those lanes, when a
@@ -2202,8 +2207,8 @@ impl<'r> Placing<'r> {
             .collect();
         let b = &mut self.pool.buffers[self.calls - 1];
         if let Some(own) = &mut b.own {
-            let from: Vec<&OwnLane> = all.iter().map(|&e| &self.own[e]).collect();
-            doc.copy_own(own, &from).map_err(|e| ChunkFault {
+            let from = all.iter().map(|&e| &self.own[e]);
+            doc.copy_own(own, from).map_err(|e| ChunkFault {
                 text: format!("EarthSciAST lane inputs: {e}"),
                 mixed_times: false,
             })?;
@@ -2373,6 +2378,7 @@ impl CellLanes {
             one_time: std::sync::atomic::AtomicBool::new(false),
             columns: Mutex::default(),
             holding: Mutex::default(),
+            kept: Mutex::default(),
         }))
     }
 
@@ -2406,6 +2412,7 @@ impl CellLanes {
                 one_time: std::sync::atomic::AtomicBool::new(false),
                 columns: Mutex::default(),
                 holding: Mutex::default(),
+                kept: Mutex::default(),
             })
         });
         kept.push((held.to_vec(), lanes.clone()));
