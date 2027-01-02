@@ -1546,9 +1546,6 @@ impl ModelData {
 mod tests {
     use super::*;
 
-    /// §8.4.1: a call takes the epoch its `t` falls in; a stage at exactly
-    /// a later boundary takes the new epoch for a two-record parameter and
-    /// the old one for a one-record parameter; `t_f`'s epoch is the last.
     /// A later sample takes the buffer that an earlier one's last holder gave
     /// back, and never one that is still held.
     #[test]
@@ -1584,6 +1581,9 @@ mod tests {
         assert_eq!(pool.take([1].into_iter()).as_ptr(), at);
     }
 
+    /// §8.4.1: a call takes the epoch its `t` falls in; a stage at exactly
+    /// a later boundary takes the new epoch for a two-record parameter and
+    /// the old one for a one-record parameter; `t_f`'s epoch is the last.
     #[test]
     fn epoch_selection() {
         let f = |x: f64| {
