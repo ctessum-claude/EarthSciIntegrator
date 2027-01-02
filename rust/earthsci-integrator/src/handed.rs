@@ -7,6 +7,12 @@
 //! that thread's [`Store`]; a lane of a lock-step batch of nodes (D252),
 //! which shares its thread with the other lanes, keeps its own store and
 //! swaps it in for each of its runs ([`StoreScope`]).
+//!
+//! A span may cross maps that write what its observeds read (`again`). Such
+//! a map closes the span when it changed any value it wrote, and the entry
+//! of the next child evaluates the document for a span that is not open. So
+//! the values stay where the map left everything as it was: an evaluation
+//! would give the same bits.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +29,9 @@ pub(crate) struct HandedSpec {
     pub(crate) node: String,
     pub(crate) from: usize,
     pub(crate) to: usize,
+    /// The maps the span crosses: the children after which the handed
+    /// document is evaluated again.
+    pub(crate) again: Vec<usize>,
     pub(crate) document: String,
     pub(crate) observeds: Vec<String>,
     /// Per reader document: each handed state it declares, with the
@@ -82,10 +91,24 @@ pub(crate) fn parse(plan: &Value) -> Result<Vec<HandedSpec>, String> {
         if to < from {
             return Err(what("to is before from"));
         }
+        let mut again = Vec::new();
+        for m in e
+            .get("again")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let m = m.as_u64().map(|m| m as usize);
+            let m = m.filter(|&m| from <= m && m < to && again.last().is_none_or(|&l| l < m));
+            again.push(m.ok_or_else(|| {
+                what("again does not list children from the first to before the last, in order")
+            })?);
+        }
         out.push(HandedSpec {
             node: s("node")?,
             from,
             to,
+            again,
             document: s("document")?,
             observeds,
             readers,
@@ -203,6 +226,32 @@ impl Store {
     /// Whether [`take_pre`] would take span `key`'s values.
     pub(crate) fn has_pre(&self, key: usize) -> bool {
         self.pre.get(&key) == Some(&self.runs) && self.spans.contains_key(&key)
+    }
+
+    /// Whether the entry of a child evaluates the document of `o`.
+    pub(crate) fn due(&self, o: Opening) -> bool {
+        match o {
+            Opening::First(key) => !self.has_pre(key),
+            Opening::Again(key) => !self.spans.contains_key(&key),
+        }
+    }
+}
+
+/// A span whose values the children from some child on read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Opening {
+    /// It opens there.
+    First(usize),
+    /// It crosses the map before that child, or opens there when the children
+    /// before it did not run (a subcycle's rest without its leading ones).
+    Again(usize),
+}
+
+impl Opening {
+    pub(crate) fn key(self) -> usize {
+        match self {
+            Opening::First(key) | Opening::Again(key) => key,
+        }
     }
 }
 
@@ -390,7 +439,11 @@ impl Binding {
 pub(crate) struct HandedSchedule {
     pub(crate) runs: Vec<HandedRun>,
     /// The spans opened at the entry of a child, by its id.
-    pub(crate) enter: HashMap<String, Vec<usize>>,
+    enter: HashMap<String, Vec<usize>>,
+    /// The spans that cross the map before a child, by the child's id.
+    again: HashMap<String, Vec<usize>>,
+    /// The spans that cross a map, by its id.
+    crossing: HashMap<String, Vec<usize>>,
     /// The spans closed after a child, by its id.
     pub(crate) leave: HashMap<String, Vec<usize>>,
     /// The spans a child lies in, by its id: closed when it fails.
@@ -399,10 +452,11 @@ pub(crate) struct HandedSchedule {
 
 impl HandedSchedule {
     /// The spans `runs` on the sequences of the schedule `root` (found by
-    /// `children_of`, which gives a sequence's children's ids by its id).
+    /// `children_of`, which gives by a sequence's id each child's id and
+    /// whether it is a map).
     pub(crate) fn build(
         runs: &[HandedRun],
-        children_of: impl Fn(&str) -> Option<Vec<String>>,
+        children_of: impl Fn(&str) -> Option<Vec<(String, bool)>>,
     ) -> Result<Self, String> {
         let mut out = HandedSchedule {
             runs: runs.to_vec(),
@@ -424,18 +478,100 @@ impl HandedSchedule {
                     ids.len()
                 ));
             }
-            out.enter.entry(ids[s.from].clone()).or_default().push(key);
-            out.leave.entry(ids[s.to].clone()).or_default().push(key);
-            for id in &ids[s.from..=s.to] {
+            let id = |i: usize| ids[i].0.clone();
+            out.enter.entry(id(s.from)).or_default().push(key);
+            out.leave.entry(id(s.to)).or_default().push(key);
+            for &m in &s.again {
+                if !ids[m].1 {
+                    return Err(format!(
+                        "plan.json: handed's span of {} crosses child {m}, which is not a map",
+                        s.node
+                    ));
+                }
+                out.crossing.entry(id(m)).or_default().push(key);
+                out.again.entry(id(m + 1)).or_default().push(key);
+            }
+            for (id, _) in &ids[s.from..=s.to] {
                 out.member.entry(id.clone()).or_default().push(key);
             }
         }
         Ok(out)
     }
 
+    /// The spans whose values the child `id` and those after it read from its
+    /// entry on.
+    pub(crate) fn openings<'a>(&'a self, id: &str) -> impl Iterator<Item = Opening> + use<'a> {
+        let first = self.enter.get(id).into_iter().flatten();
+        let again = self.again.get(id).into_iter().flatten();
+        (first.map(|&k| Opening::First(k))).chain(again.map(|&k| Opening::Again(k)))
+    }
+
+    /// Before the child `id` runs, or (`limits`) before the limits evaluated
+    /// at its entry: evaluates the documents of its spans that are due there,
+    /// at the state read through `x`.
+    pub(crate) fn enter(
+        &self,
+        id: &str,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+        limits: bool,
+    ) -> Result<(), String> {
+        for o in self.openings(id) {
+            let held = match o {
+                Opening::First(key) => !limits && take_pre(key),
+                Opening::Again(key) => get(key).is_some(),
+            };
+            if !held {
+                self.open_at(o.key(), x, p, t, limits)?;
+            } else if cfg!(debug_assertions) && matches!(o, Opening::Again(_)) {
+                crate::debug_checks::run(|| self.check_held(o.key(), x, p, t))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The map `id` changed a value it wrote: what the spans that cross it
+    /// hold is not valid any more.
+    pub(crate) fn map_changed(&self, id: &str) {
+        for &key in self.crossing.get(id).into_iter().flatten() {
+            close(key);
+        }
+    }
+
+    /// Checks that the values span `key` holds are those its handed document
+    /// gives now.
+    fn check_held(
+        &self,
+        key: usize,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+    ) -> Result<(), String> {
+        let held = get(key).expect("the span is open");
+        let now = self.evaluate(key, Arc::default(), x, p, t)?;
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let same = held.at_cells == now.at_cells
+            && match (&held.vals, &now.vals) {
+                // Readers in a group take the group's elements alone.
+                (Buffers::Whole(a), Buffers::Whole(b)) => {
+                    crate::planned::cell_scope_sets().is_some()
+                        || a.iter().zip(b).all(|(a, b)| bits(a) == bits(b))
+                }
+                (Buffers::Cells(_, a), Buffers::Cells(_, b)) => bits(a) == bits(b),
+                _ => false,
+            };
+        assert!(
+            same,
+            "{}: values kept across a map differ from those of an evaluation after it",
+            self.runs[key].spec.document
+        );
+        Ok(())
+    }
+
     /// Evaluates span `key`'s handed document at the state read through
     /// `x` and opens it.
-    pub(crate) fn open_at(
+    fn open_at(
         &self,
         key: usize,
         x: &dyn Fn(usize) -> f64,
@@ -443,17 +579,57 @@ impl HandedSchedule {
         t: f64,
         pre: bool,
     ) -> Result<(), String> {
+        open(key, self.evaluate(key, take_spare(key), x, p, t)?, pre);
+        Ok(())
+    }
+
+    /// The values of span `key` at the state read through `x`, in `v`, which
+    /// nothing else holds.
+    fn evaluate(
+        &self,
+        key: usize,
+        mut v: Arc<Values>,
+        x: &dyn Fn(usize) -> f64,
+        p: &[f64],
+        t: f64,
+    ) -> Result<Arc<Values>, String> {
         let r = &self.runs[key];
         let whole =
             crate::planned::cell_scope_sets().is_some_and(|sets| !r.readers.at_cells(&sets));
         let _scope = whole.then(|| crate::planned::CellScope::enter(Arc::from([]), Arc::from([])));
-        let mut v = take_spare(key);
         let to = Arc::get_mut(&mut v).expect("nothing else holds a spare");
         to.at_cells = r
             .eval
             .handed_values_into(x, p, t, &mut to.vals)
             .map_err(|e| format!("the handed document {}: {e}", r.spec.document))?;
-        open(key, v, pre);
-        Ok(())
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When the entry of the child after a crossed map (or its limits)
+    /// evaluates the document (spec/plan.md §6.14, "At run time").
+    #[test]
+    fn a_crossing_span_is_due_unless_it_still_holds_its_values() {
+        let (first, again) = (Opening::First(7), Opening::Again(7));
+        let due = |o| STORE.with(|s| s.borrow().due(o));
+        // 1: the leading children's entry.
+        assert!(due(first));
+        open(7, Values::default(), false);
+        ran();
+        // 2: the rest after them, when the map left its states as they were
+        // and when it did not.
+        assert!(!due(again));
+        close(7);
+        assert!(due(again));
+        open(7, Values::default(), true);
+        assert!(!due(again));
+        // 3: the rest once more, after the span's last child closed it.
+        ran();
+        close(7);
+        assert!(due(again));
     }
 }

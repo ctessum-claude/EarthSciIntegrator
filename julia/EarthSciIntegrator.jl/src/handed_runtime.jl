@@ -34,6 +34,7 @@ function parse_handed(plan)
         end
         from, to = Int(e["from"]), Int(e["to"])
         to < from && throw(what("to is before from"))
+        haskey(e, "again") && throw(what("a span that crosses a map is not supported yet"))
         push!(out, HandedSpan(String(e["node"]), from, to, String(e["document"]), obs, readers))
     end
     return out

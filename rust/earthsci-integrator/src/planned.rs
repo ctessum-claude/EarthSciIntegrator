@@ -9168,15 +9168,19 @@ impl PlannedFrozen {
         let doc = self.observeds.as_ref().unwrap_or(&self.resid);
         let served = cell_scope()
             .is_some_and(|(_, cells)| wide::served_elements(doc, &cells, &at, &mut values));
-        // The group's own evaluation has the same bits ([`Document::eval_by`]
-        // checks them where the shared call's are not taken here).
-        if !served || cfg!(debug_assertions) {
-            let taken = served.then(|| std::mem::take(&mut values));
+        if !served {
             self.eval_by(x, p, t, |du| {
                 values.extend(at.slots.iter().map(|&k| du[k]));
             })?;
-            let same = |(a, b): (&f64, &f64)| a.to_bits() == b.to_bits();
-            assert!(taken.is_none_or(|v| v.iter().zip(&values).all(same)));
+        } else if cfg!(debug_assertions) {
+            // The group's own evaluation has the same bits ([`Document::eval_by`]
+            // checks them where the shared call's are not taken here).
+            crate::debug_checks::run(|| {
+                self.eval_by(x, p, t, |du| {
+                    let same = |(&k, v): (&usize, &f64)| du[k].to_bits() == v.to_bits();
+                    assert!(at.slots.iter().zip(&values).all(same));
+                })
+            })?;
         }
         *vals = Buffers::Cells(at, values);
         Ok(at_cells)

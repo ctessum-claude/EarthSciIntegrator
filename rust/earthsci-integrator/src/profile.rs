@@ -506,7 +506,8 @@ fn timed_document_because<R>(
     discard_on_replay: bool,
     whole: Option<Arc<str>>,
 ) -> R {
-    if !active() {
+    // What only a debug build evaluates is no part of the run.
+    if !active() || crate::debug_checks::running() {
         return f();
     }
     let start = now();

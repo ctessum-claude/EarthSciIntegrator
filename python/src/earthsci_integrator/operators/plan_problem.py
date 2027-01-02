@@ -796,6 +796,12 @@ def _handing(files: "PlanFiles") -> list[Mapping[str, Any]]:
             raise ConfigError(f"{document}: the schedule has no sequence {entry['node']!r}")
         if not 0 <= entry["from"] <= entry["to"] < len(node.children):
             raise ConfigError(f"{document}: node {node.id!r} does not have the children it names")
+        if "again" in entry:
+            raise UnsupportedError(
+                "handed observeds with `again` (a map that changes what they read), which a plan "
+                "has only in a subcycle with group: it comes with these subcycles",
+                node.id,
+            )
         # A node inside a child, or one that applies a stage map, does not read these values.
         span = {
             child.id

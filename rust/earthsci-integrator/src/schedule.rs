@@ -1295,7 +1295,10 @@ impl<T: Scalar> Schedule<T> {
                         _ => None,
                     }
                 }
-                find(root, id).map(|c| c.iter().map(|n| n.id().to_string()).collect())
+                find(root, id).map(|c| {
+                    let of = |n: &SNode| (n.id().to_string(), matches!(n, SNode::Map { .. }));
+                    c.iter().map(of).collect()
+                })
             })
             .map_err(Error::Config)?;
         }
@@ -4833,8 +4836,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
     }
 
     /// What comes before child `i` of a sequence: the spans that open at its
-    /// entry (spec/plan.md §6.14, D262), unless their limits evaluated them at
-    /// this state, and the values its increment is taken from.
+    /// entry or cross the map before it (spec/plan.md §6.14, D262), unless they
+    /// hold the values of this state already, and the values its increment is taken from.
     fn enter_child(
         &self,
         children: &[SNode],
@@ -4845,13 +4848,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         t0: f64,
     ) -> Result<ChildEntry, Error> {
         let handed = &self.sched.handed;
-        for &k in handed.enter.get(children[i].id()).into_iter().flatten() {
-            if !crate::handed::take_pre(k) {
-                handed
-                    .open_at(k, &|j| u[j].to_f64(), &self.p, t0, false)
-                    .map_err(Error::Run)?;
-            }
-        }
+        handed
+            .enter(children[i].id(), &|j| u[j].to_f64(), &self.p, t0, false)
+            .map_err(Error::Run)?;
         let Some(inc) = increments else {
             return Ok(ChildEntry::default());
         };
@@ -4905,7 +4904,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Before the limits of a subcycle whose child is `child` (with `after`
     /// leading children): the spans that open at the entry of the child
-    /// the limits are evaluated before, evaluated at `u` (spec/plan.md
+    /// the limits are evaluated before, or cross the map before it, at `u` (spec/plan.md
     /// §6.14), so the limit documents among their readers read them.
     pub(super) fn handed_before_limits(
         &self,
@@ -4924,12 +4923,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         let Some(c) = children.get(after) else {
             return Ok(());
         };
-        for &k in handed.enter.get(c.id()).into_iter().flatten() {
-            handed
-                .open_at(k, &|j| u[j].to_f64(), &self.p, t, true)
-                .map_err(Error::Run)?;
-        }
-        Ok(())
+        handed
+            .enter(c.id(), &|j| u[j].to_f64(), &self.p, t, true)
+            .map_err(Error::Run)
     }
 
     /// A grouped subcycle's leading solves (`after`, D182) at `a`: the
@@ -5848,14 +5844,22 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
                         mask: mask.clone(),
                     }));
                 }
+                let mut changed = false;
+                let mut write = |j: usize, value: T| {
+                    changed |= u[j].to_bits_u64() != value.to_bits_u64();
+                    u[j] = value;
+                };
                 if local_map.is_some() {
                     for (&j, &value) in m.writes.iter().zip(&out) {
-                        u[j] = value;
+                        write(j, value);
                     }
                 } else {
                     for &j in m.only.as_deref().unwrap_or(&m.writes) {
-                        u[j] = out[j];
+                        write(j, out[j]);
                     }
+                }
+                if changed {
+                    self.sched.handed.map_changed(id);
                 }
                 *m.out.lock().unwrap_or_else(|e| e.into_inner()) = out;
                 self.tape_out.push(TapeRecord::Map {

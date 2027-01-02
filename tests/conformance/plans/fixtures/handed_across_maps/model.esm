@@ -1,0 +1,84 @@
+{
+  "esm": "2.1.0",
+  "metadata": {
+    "name": "handed_across_maps",
+    "description": "Planner fixture of a span that crosses a map (spec/plan.md §6.14). In each of three cells, a' = -rate a with the observed rate = k exp(-square), square = a^2. The map seed adds `dose` to a where square is below `least`, and so writes what rate reads; the limit, the map note (which keeps rate in b) and the leaf read rate after it. At the defaults seed changes the first cell only. The map mark keeps ahead = rate seeded in b, and so reads rate and what seed reads. The maps push and blend both read shade = exp(-b): push adds it to a where square is below `least`, and blend keeps rate shade in b."
+  },
+  "index_sets": {"cell": {"kind": "interval", "size": 3}},
+  "models": {
+    "Box": {
+      "variables": {
+        "a": {"type": "unknown", "shape": ["cell"], "default": [0.05, 1.0, 2.0]},
+        "b": {"type": "unknown", "shape": ["cell"], "default": 0.0},
+        "k": {"type": "parameter", "shape": ["cell"], "default": [3.0, 2.0, 9.0]},
+        "least": {"type": "parameter", "default": 0.01},
+        "dose": {"type": "parameter", "default": 0.5},
+        "square": {"type": "unknown", "shape": ["cell"]},
+        "rate": {"type": "unknown", "shape": ["cell"]},
+        "seeded": {"type": "unknown", "shape": ["cell"]},
+        "ahead": {"type": "unknown", "shape": ["cell"]},
+        "shade": {"type": "unknown", "shape": ["cell"]},
+        "pushed": {"type": "unknown", "shape": ["cell"]},
+        "blended": {"type": "unknown", "shape": ["cell"]}
+      },
+      "equations": [
+        {
+          "lhs": "square",
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "^", "args": [{"op": "index", "args": ["a", "i"]}, 2]}}
+        },
+        {
+          "lhs": "rate",
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "*", "args": [
+              {"op": "index", "args": ["k", "i"]},
+              {"op": "exp", "args": [{"op": "-", "args": [{"op": "index", "args": ["square", "i"]}]}]}
+            ]}}
+        },
+        {
+          "lhs": "seeded",
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "ifelse", "args": [
+              {"op": "<", "args": [{"op": "index", "args": ["square", "i"]}, "least"]},
+              {"op": "+", "args": [{"op": "index", "args": ["a", "i"]}, "dose"]},
+              {"op": "index", "args": ["a", "i"]}
+            ]}}
+        },
+        {
+          "lhs": "ahead",
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "*", "args": [{"op": "index", "args": ["rate", "i"]}, {"op": "index", "args": ["seeded", "i"]}]}}
+        },
+        {
+          "lhs": "shade",
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "exp", "args": [{"op": "-", "args": [{"op": "index", "args": ["b", "i"]}]}]}}
+        },
+        {
+          "lhs": "pushed",
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "ifelse", "args": [
+              {"op": "<", "args": [{"op": "index", "args": ["square", "i"]}, "least"]},
+              {"op": "+", "args": [{"op": "index", "args": ["a", "i"]}, {"op": "index", "args": ["shade", "i"]}]},
+              {"op": "index", "args": ["a", "i"]}
+            ]}}
+        },
+        {
+          "lhs": "blended",
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "*", "args": [{"op": "index", "args": ["rate", "i"]}, {"op": "index", "args": ["shade", "i"]}]}}
+        },
+        {
+          "lhs": {"op": "D", "args": ["a"], "wrt": "t"},
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}},
+            "expr": {"op": "*", "args": [-1, {"op": "index", "args": ["rate", "i"]}, {"op": "index", "args": ["a", "i"]}]}}
+        },
+        {
+          "lhs": {"op": "D", "args": ["b"], "wrt": "t"},
+          "rhs": {"op": "faq", "output_idx": ["i"], "args": [], "ranges": {"i": {"from": "cell"}}, "expr": 0.0}
+        }
+      ]
+    }
+  },
+  "solver": {"time_span": {"start": 0, "end": 2}}
+}

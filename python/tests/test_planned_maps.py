@@ -324,6 +324,14 @@ def test_a_reader_that_is_not_a_map_is_refused(directory, tmp_path):
         load_plan(edited(directory, tmp_path / "edited", change))
 
 
+def test_a_span_that_crosses_a_map_is_refused(directory, tmp_path):
+    def change(raw):
+        raw["handed"][0]["again"] = [1]
+
+    with pytest.raises(UnsupportedError, match=r"`again`.*a subcycle with group.*'root'"):
+        load_plan(edited(directory, tmp_path / "edited", change))
+
+
 def _other_name(raw):
     raw["handed"][0]["readers"]["derived/lower.map.esm"]["M.other"] = "M.rate"
 

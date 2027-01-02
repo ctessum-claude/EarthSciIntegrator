@@ -308,17 +308,24 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
         };
         cached_width(&mut widths, i, || batch.iter().filter_map(cells).sum())
     };
-    // The spans that open at a child's entry and are evaluated at the
-    // group's cells.
+    // The spans that open at a child's entry or cross the map before it, and
+    // the documents of those that are evaluated at the group's cells.
     let spans = |i: usize| {
-        let ids = children.get(i).and_then(|c| sched.handed.enter.get(c.id()));
-        ids.into_iter().flatten().copied()
+        let child = children.get(i).into_iter();
+        child.flat_map(|c| sched.handed.openings(c.id()))
     };
     let span_docs = |i: usize| {
         spans(i)
-            .map(|k| &sched.handed.runs[k])
+            .map(|o| &sched.handed.runs[o.key()])
             .filter(|r| r.readers.at_cells(sets))
             .map(|r| &*r.eval)
+    };
+    // Of the lanes `at`, those at which the entry of child `i` evaluates a
+    // span's document: every lane where the span opens, and where it crosses
+    // the map before the child, those at which the map changed something.
+    let entering = |run: &Lanes<'_, '_, T>, i: usize, at: &[usize]| -> Vec<usize> {
+        let due = |l: &usize| spans(i).any(|o| run.lanes[*l].handed.due(o));
+        at.iter().copied().filter(due).collect()
     };
     let fail = |run: &mut Lanes<'_, '_, T>, l: usize, e: Error| {
         let lane = &mut run.lanes[l];
@@ -338,14 +345,16 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
             crate::profile::round(at.len());
             let i = match pos {
                 Pos::Limits => {
-                    let docs = run.evaluate(span_docs(after), &at, &m, false, &[]);
-                    for k in 0..at.len() {
-                        let m = &*m[run.of[at[k]]];
-                        let done = run.visit(k, &at, &docs, |lane, ex| {
+                    let due = entering(&run, after, &at);
+                    let docs = run.evaluate(span_docs(after), &due, &m, false, &[]);
+                    for (k, &l) in at.iter().enumerate() {
+                        let (from, k, of) = shared(&docs, &due, k, &at);
+                        let m = &*m[run.of[l]];
+                        let done = run.visit(k, of, &from, |lane, ex| {
                             ex.handed_before_limits(&groups[lane.g].child, after, m, lane.a)
                         });
                         if let Err(e) = done {
-                            fail(&mut run, at[k], e);
+                            fail(&mut run, l, e);
                         }
                     }
                     at = running(&run);
@@ -375,19 +384,12 @@ pub(in crate::schedule) fn direct_batch<T: Scalar>(
                 }
                 Pos::Lead(i) | Pos::Rest(i) => i,
             };
-            // The child's entry: its spans, unless the limits opened them.
-            let entering = |run: &Lanes<'_, '_, T>| -> Vec<usize> {
-                let new = |l: &usize| spans(i).any(|k| !run.lanes[*l].handed.has_pre(k));
-                at.iter().copied().filter(new).collect()
-            };
-            let at_entry = entering(&run);
+            // The child's entry: its spans, where a lane does not hold them.
+            let at_entry = entering(&run, i, &at);
             let docs = run.evaluate(span_docs(i), &at_entry, &m, false, &[]);
             let mut entries: Vec<Option<ChildEntry>> = Vec::with_capacity(at.len());
             for (k, &l) in at.iter().enumerate() {
-                let (from, k0, of) = match at_entry.iter().position(|&x| x == l) {
-                    Some(j) => (Rc::clone(&docs), j, &at_entry),
-                    None => (Rc::default(), k, &at),
-                };
+                let (from, k0, of) = shared(&docs, &at_entry, k, &at);
                 let m = &*m[run.of[l]];
                 let entered = run.visit(k0, of, &from, |lane, ex| {
                     let (children, increments) = child_of(lane.g);
@@ -590,6 +592,20 @@ pub(in crate::schedule) fn invariants_at<T: Scalar>(
 ) -> Option<InvariantScope> {
     let entered = enter_invariants(ops, &|j| u[j].to_f64(), p, t).ok()?;
     entered.and_then(|_| InvariantScope::current())
+}
+
+/// What the `k`th lane of `at` takes from `docs`, which were evaluated for
+/// the lanes `of`, with its place among the lanes it is given with.
+fn shared<'a>(
+    docs: &Evaluated,
+    of: &'a [usize],
+    k: usize,
+    at: &'a [usize],
+) -> (Evaluated, usize, &'a [usize]) {
+    match of.iter().position(|&l| l == at[k]) {
+        Some(j) => (Rc::clone(docs), j, of),
+        None => (Rc::default(), k, at),
+    }
 }
 
 /// Takes the lanes that have ended out of `at` and `entries`.
