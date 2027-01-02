@@ -918,6 +918,13 @@ end
         @test run.retcode == "Success"
         taken = steps(run)
         @test length(taken) == 8   # two groups in four macro steps
+        # A checkpoint holds them, so each macro step taken again from its
+        # checkpoint is the one the run took.
+        for k in 0:3
+            u, tape, _ = SG.rerun_macro(run, k)
+            @test u == run.checkpoints[k + 2].u
+            @test [r.steps for r in tape.records if r isa SG.LeafRecord && occursin("x_decay", r.path)] == taken[(2k + 1):(2k + 2)]
+        end
         # With one substep per macro step, an ungrouped run gives an independent
         # reference for the PI error history carried across macro steps.
         delete!(node, "group")

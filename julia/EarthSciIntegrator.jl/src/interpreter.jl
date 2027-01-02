@@ -716,8 +716,8 @@ end
 split_frozen_operators(run) = frozen_operators(run, filter(n -> n isa SplitNode, allnodes(run.root)))
 
 """Each node's held frozen tendencies (D145), by id, for a checkpoint."""
-frozen_checkpoint(run) = Dict{String, Vector{Any}}(
-    id => Any[copy(f.held) for f in ops] for (id, ops) in frozen_operators(run)
+frozen_checkpoint(run, nodes = allnodes(run.root)) = Dict{String, Vector{Any}}(
+    id => Any[copy(f.held) for f in ops] for (id, ops) in frozen_operators(run, nodes)
 )
 
 """Put back the held frozen tendencies saved at a checkpoint."""
@@ -1198,13 +1198,7 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
     run.pcur = nothing
     restore_frozen!(run, Dict(), split_frozen_operators(run))
     run.controllers = Dict{String, ControllerState}(id => ControllerState(l.tab.controller) for (id, l) in run.leaves)
-    for n in allnodes(run.root)
-        n isa GroupedSubcycleNode || continue
-        for (child, controllers) in zip(n.children, n.controllers)
-            empty!(controllers)
-            restore_frozen!(run, Dict(), frozen_operators(run, allnodes(child)))
-        end
-    end
+    restore_groups!(run, Dict())
     run.tape = Tape()
     # D286: a forcing gradient's epochs, before the first invocation.
     isempty(run.wrt_forcing) || record_forcing_epochs!(run.tape, run)
@@ -1226,7 +1220,7 @@ function _forward_run!(run::Run, checkpoints, io, keep_history)
     empty!(run.every_at)
     function checkpoint!(k, t, state)
         ctrls = Dict(id => copy(c) for (id, c) in run.controllers)
-        cp = Checkpoint(k, t, copy(state), ctrls, scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run))
+        cp = Checkpoint(k, t, copy(state), ctrls, scope_checkpoint(run), _pcopy(run), frozen_checkpoint(run), groups_checkpoint(run))
         return save_checkpoint!(checkpoints, io, cp)
     end
     try
@@ -1339,6 +1333,43 @@ function scope_checkpoint(run::Run)
     return out
 end
 
+"""The grouped subcycles of the schedule below `n`, without those inside a group of another."""
+function _grouped_subcycles(n::Node, acc = GroupedSubcycleNode[])
+    n isa GroupedSubcycleNode && return push!(acc, n)
+    foreach(c -> _grouped_subcycles(c, acc), children(n))
+    return acc
+end
+
+"""
+A checkpoint's part for the grouped subcycles of the schedule below `root`:
+by node id, per group, the controller states and the held frozen tendencies
+of its leaves, and the same of the grouped subcycles within the group. The
+groups' leaves have the same ids, so neither is in the run's own parts.
+"""
+groups_checkpoint(run::Run, root::Node = run.root) = Dict{String, Any}(
+    n.id => Any[
+        (
+            controllers = Dict{String, ControllerState}(id => copy(c) for (id, c) in controllers),
+            frozen = frozen_checkpoint(run, allnodes(child)), groups = groups_checkpoint(run, child),
+        ) for (child, controllers) in zip(n.children, n.controllers)
+    ] for n in _grouped_subcycles(root)
+)
+
+"""Put back what the groups kept at a checkpoint ([`groups_checkpoint`](@ref)); nothing for a node that `saved` lacks."""
+function restore_groups!(run::Run, saved, root::Node = run.root)
+    for n in _grouped_subcycles(root)
+        groups = get(saved, n.id, nothing)
+        for (γ, child) in enumerate(n.children)
+            empty!(n.controllers[γ])
+            g = groups === nothing ? nothing : groups[γ]
+            restore_frozen!(run, g === nothing ? Dict() : g.frozen, frozen_operators(run, allnodes(child)))
+            g === nothing || merge!(n.controllers[γ], Dict(id => copy(c) for (id, c) in g.controllers))
+            restore_groups!(run, g === nothing ? Dict() : g.groups, child)
+        end
+    end
+    return nothing
+end
+
 """A replay from the tape: refused for a run with a scoped leaf, whose tape holds no steps (M4, spec/partitioning.md §11)."""
 function check_unscoped(run::Run)
     for (id, l) in run.leaves
@@ -1381,11 +1412,14 @@ function rerun_macro(run::Run, k::Integer)
     run.pcur = cp.p === nothing ? nothing : copy(cp.p)
     fend = frozen_checkpoint(run)
     restore_frozen!(run, cp.frozen)
+    gend = groups_checkpoint(run)
+    restore_groups!(run, cp.groups)
     u = try
         advance_node!(run, ctx, run.root, copy(cp.u), ta, tb)
     finally
         run.pcur = pend
         restore_frozen!(run, fend)
+        restore_groups!(run, gend)
         for (id, saved) in held
             restore!(run.leaves[id].scope, saved)
         end
