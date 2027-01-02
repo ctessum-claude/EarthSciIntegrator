@@ -3,6 +3,8 @@
 //! spec/run-config.md §4.3, §4.10; D95, D120–D122). The Julia
 //! implementation is `algebraic_runtime.jl`; this follows it.
 
+mod relax_batch;
+
 use crate::config::{increment_element, increment_range_at};
 use crate::operator::Operator;
 use crate::solve_lanes::{run_lanes, LaneRequests, LaneRun};
@@ -2149,6 +2151,8 @@ impl<B: Refilled> std::ops::DerefMut for Lent<B> {
 
 impl<B: Refilled + Clone> Clone for Lent<B> {
     fn clone(&self) -> Self {
+        // In memory of the node's, which it gives back: a node keeps as many
+        // as were in use at once, copies among them.
         let mut copy = Lent::of(self.home.as_ref());
         copy.of.clone_from(&self.of);
         copy
@@ -3308,7 +3312,7 @@ impl Evals {
                 (f.values(&r.state_f64(z), p, r.t)?, None)
             };
             let v = Values::filled(self.spare.as_ref(), |v| {
-                v.observeds.clone_from(&vals);
+                v.observeds = vals;
                 Ok::<_, String>(())
             })?;
             (v, g)
@@ -4572,6 +4576,8 @@ struct RelaxSlots {
     /// Where the lanes' results hold the observeds read, by the places in
     /// the cells' columns they were found from ([`RelaxJob::new`]).
     read: OnceLock<(Arc<Vec<ColumnSlots>>, Arc<ReadSlots>)>,
+    /// Where the lanes of a batch hold them ([`relax_batch`]).
+    batch: OnceLock<Option<relax_batch::BatchCells>>,
 }
 
 impl RelaxSlots {
@@ -4628,6 +4634,7 @@ impl RelaxSlots {
                 cell_of: bl.cells.map(|c| c.cell_of().to_vec()).unwrap_or_default(),
                 n_cells: bl.cells.map_or(0, |c| c.n_cells()),
                 read: OnceLock::new(),
+                batch: OnceLock::new(),
             })
         };
         match entries {
@@ -5023,9 +5030,15 @@ pub(crate) struct RelaxJob {
     failed: bool,
     /// A shared call failed and none of its lanes alone.
     broken: Option<String>,
+    /// Its passes are made by [`run_lanes`], not in a batch.
+    alone: bool,
 }
 
 impl RelaxJob {
+    fn waits(&self) -> bool {
+        !self.failed && matches!(self.next, RelaxNext::Evaluate { .. })
+    }
+
     fn new(
         run: Lent<Box<RelaxRun>>,
         snapped: bool,
@@ -5049,6 +5062,7 @@ impl RelaxJob {
             frozen,
             failed: false,
             broken: None,
+            alone: false,
         }
     }
 
@@ -5092,7 +5106,7 @@ impl LaneRun for RelaxJob {
     }
 
     fn waits_for(&self) -> Option<usize> {
-        (!self.failed && matches!(self.next, RelaxNext::Evaluate { .. })).then_some(0)
+        self.waits().then_some(0)
     }
 
     /// The iterate at each of the cells still taking passes, or the snapped
@@ -5144,11 +5158,25 @@ impl LaneRun for RelaxJob {
 }
 
 /// Makes the passes of several lanes' `relax` attempts, each from the
-/// evaluation it stopped at to its end, in shared calls ([`run_lanes`]). The
-/// arithmetic of a pass is the same code as in one made alone ([`RelaxRun`]).
+/// evaluation it stopped at to its end, in shared calls: those whose cells
+/// hold one block each, all alike, over the calls' lanes ([`relax_batch`]),
+/// the others, and an attempt that meets a value that is not finite or a
+/// call that fails, one by one between the calls ([`run_lanes`]).
 pub(crate) fn relax_lanes(jobs: &mut [&mut RelaxJob], batch: Option<usize>) {
     crate::lanes::RELAX_KERNEL_SOLVES.fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
-    run_lanes(jobs, batch);
+    for first in 0..jobs.len() {
+        if jobs[first].waits() && !jobs[first].alone {
+            relax_batch::relax_batch(jobs, first, batch);
+        }
+    }
+    if !jobs.iter().any(|j| j.alone) {
+        return;
+    }
+    let mut jobs: Vec<&mut RelaxJob> = (jobs.iter_mut())
+        .filter(|j| j.alone)
+        .map(|j| &mut **j)
+        .collect();
+    run_lanes(&mut jobs, batch);
 }
 
 /// A solve's lower and upper bounds and scales, per unknown DOF.
@@ -5643,10 +5671,9 @@ fn solve_from<'s, T: Scalar>(
         ev.g = g;
     }
     (o.ok, o.iterations, o.recover) = (ok, it, actions);
-    refill(&mut o.z, z.iter().copied());
-    ev.z = z;
+    ev.z = std::mem::replace(&mut o.z, z);
     if ok {
-        refill_each(&mut o.last_pass, last.iter());
+        std::mem::swap(&mut o.last_pass, &mut last);
         match (&ev.held, m.relax.as_ref(), fz) {
             (Some(held), Some(rx), Some(f)) => {
                 let out = o.last_pass_elements.get_or_insert_default();
@@ -6496,6 +6523,7 @@ mod relax_cell_tests {
                 of: of.clone(),
                 n_cells: BLOCKS.div_ceil(2),
                 read: OnceLock::new(),
+                batch: OnceLock::new(),
             };
             let mut run = RelaxRun {
                 k: 1,
@@ -7385,14 +7413,35 @@ mod kept_buffers {
         assert_eq!(spare(), 2);
     }
 
+    #[test]
+    fn a_checkpoints_copies_add_no_spare_runs() {
+        let node = SolveEntries::new(1);
+        for _ in 0..8 {
+            let mut run = Lent::of(Some(&node.runs));
+            refill(&mut run.z, [1.0]);
+            let saved = RelaxSaved::Done(run, RelaxEnd::Stopped);
+            drop(saved.clone());
+            drop(saved);
+            // The run and its copy, which were in use at once.
+            assert_eq!(node.runs.0.lock().unwrap().len(), 2);
+        }
+    }
+
     /// A capacity of 3 for the one unknown, except beyond `p[1]`, where the
     /// evaluation fails.
-    struct Capacity([String; 1]);
+    struct Capacity([String; 1], std::sync::atomic::AtomicUsize);
 
     impl FrozenEval for Capacity {
         fn values(&self, x: &[f64], p: &[f64], _: f64) -> Result<Vec<Vec<f64>>, String> {
             (x[0] <= p[1])
-                .then(|| vec![vec![3.0]])
+                .then(|| {
+                    let vals = vec![vec![3.0]];
+                    self.1.store(
+                        vals[0].as_ptr() as usize,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    vals
+                })
                 .ok_or_else(|| "beyond".to_string())
         }
 
@@ -7420,18 +7469,38 @@ mod kept_buffers {
     }
 
     #[test]
+    fn whole_evaluation_keeps_the_observed_buffer() {
+        let f = Capacity(["capacity".into()], Default::default());
+        let r = SolveResidual::<f64> {
+            ops: &[Arc::new(crate::toy::Source)],
+            dofs: &[0],
+            u: SolveState::Values(&[0.0]),
+            t: 0.0,
+            team: None,
+        };
+        let vals = Evals::default().vals(&r, &f, &[1.0], &[1.0, 9.0]).unwrap();
+        assert_eq!(
+            vals[0].as_ptr() as usize,
+            f.1.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[test]
     fn what_a_solve_works_in_returns_to_the_node_however_it_ends() {
         let info = AlgebraicInfo {
             dofs: vec![0],
             names: vec!["z".into()],
             lower: vec![Some(Bound::Const(0.0))],
             upper: vec![Some(Bound::Const(2.0))],
-            frozen: Some(Frozen(Arc::new(Capacity(["capacity".into()])))),
+            frozen: Some(Frozen(Arc::new(Capacity(
+                ["capacity".into()],
+                Default::default(),
+            )))),
             extents: [("z".to_string(), vec![1])].into(),
             ..AlgebraicInfo::concat(&[])
         };
         let method = |maxiter: usize, recover: Value| {
-            let m = serde_json::json!({"relax": {"capacity": {"z": "capacity"}},
+            let m = serde_json::json!({"relax": {"capacity": {"z": "capacity"}, "last_pass": {"out": "capacity"}},
                 "maxiter": maxiter, "recover": recover});
             SolveMethod::from_json(&m, "kept").unwrap()
         };
@@ -7482,6 +7551,18 @@ mod kept_buffers {
             assert_eq!((kept, run()), ([1; 4], first), "{how}");
         };
         check("solved");
+        // The next successful solve hands both completed buffers to the outcome.
+        solve(&method(9, none()), 9.0).unwrap();
+        let buffers = || {
+            let ev = node.evals.0.lock().unwrap();
+            (ev[0].z.as_ptr(), ev[0].last_pass[0].as_ptr())
+        };
+        let before = buffers();
+        solve(&method(9, none()), 9.0).unwrap();
+        {
+            let o = node.outcomes.0.lock().unwrap();
+            assert_eq!(before, (o[0].z.as_ptr(), o[0].last_pass[0].as_ptr()));
+        }
         assert!(!solve(&method(1, none()), 9.0).unwrap().0);
         check("not converged");
         assert!(solve(&method(9, none()), 1.0).is_err());
