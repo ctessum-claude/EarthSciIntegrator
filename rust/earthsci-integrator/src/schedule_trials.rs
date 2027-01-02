@@ -13,7 +13,7 @@ pub(super) struct TrialSetup<'t> {
     pub(super) after: usize,
     /// Whether the child is run as one node, not one child of its sequence
     /// after another.
-    whole: bool,
+    pub(super) whole: bool,
     pub(super) spec: Option<&'t LimitSpec>,
     pub(super) g: usize,
     pub(super) tol: &'t GroupTolerance,
@@ -298,6 +298,22 @@ pub(super) struct TrialLane<'t, 'p: 't, T: Scalar> {
 }
 
 impl<'t, 'p: 't, T: Scalar> TrialLane<'t, 'p, T> {
+    /// The child of the group's sequence the lane stands at, and the interval
+    /// it runs over.
+    fn child_span(&self) -> (usize, f64, f64) {
+        let (from, to) = self.d.span();
+        let to = if self.d.phase == Phase::Start {
+            from
+        } else {
+            to
+        };
+        match self.at {
+            At::Rest(i) => (i, from, to),
+            At::Lead(i) => (i, to, to),
+            _ => unreachable!("not a child's position"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         ex: &Exec<'p, '_, T>,
@@ -691,6 +707,50 @@ impl<'p, T: Scalar> Exec<'p, '_, T> {
             }
             At::Close => Ok(()),
         }
+    }
+
+    /// Begins the solve node the lane stands at, up to the first evaluation
+    /// it can share ([`crate::algebraic::start_solve`]); [`Exec::end_solve`]
+    /// ends the node.
+    pub(super) fn begin_solve(
+        &mut self,
+        lane: &mut TrialLane<'_, 'p, T>,
+        u: &mut [T],
+    ) -> Result<ChildEntry, Error> {
+        let (i, t, _) = lane.child_span();
+        let (children, increments) = lane.set.nodes();
+        let history = match lane.at {
+            At::Lead(_) => &lane.led,
+            _ => &lane.history,
+        };
+        let SNode::Solve { idx, .. } = &children[i] else {
+            unreachable!("a solve's position");
+        };
+        let entry = self.enter_child(children, increments, i, history, u, t)?;
+        let p = entry.params.as_deref().unwrap_or(&self.p);
+        self.started = Some(self.start_solve(*idx, u, t, p));
+        Ok(entry)
+    }
+
+    /// Ends the node [`Exec::begin_solve`] began, its first attempt made.
+    pub(super) fn end_solve(
+        &mut self,
+        lane: &mut TrialLane<'_, 'p, T>,
+        u: &mut [T],
+        entry: ChildEntry,
+    ) -> Result<(), Error> {
+        let (i, t, to) = lane.child_span();
+        let (children, increments) = lane.set.nodes();
+        let r = match self.started.as_mut().and_then(|s| s.newton()?.broken()) {
+            Some(e) => Err(Error::Run(e.to_string())),
+            None => self.exec_node(&children[i], u, t, to, false, entry.params.as_deref()),
+        };
+        self.started = None;
+        let history = match lane.at {
+            At::Lead(_) => &mut lane.led,
+            _ => &mut lane.history,
+        };
+        self.leave_child(children, increments, i, history, u, entry, r)
     }
 
     /// The lane's evaluation gave `r`: it moves on, or, where a failure

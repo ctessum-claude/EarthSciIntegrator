@@ -189,7 +189,13 @@ struct SharedLists<T: 'static> {
     results: Option<Rc<Vec<WideResults>>>,
     /// Each lane's invariants.
     invariants: Vec<Option<InvariantScope>>,
+    /// Each lane's begun solve.
+    begun: Vec<Option<BegunSolve>>,
 }
+
+/// What the entry of a solve's node left, and the fault of a shared call it
+/// read.
+type BegunSolve = (Result<ChildEntry, Error>, Option<Error>);
 
 impl<T> Default for SharedLists<T> {
     fn default() -> Self {
@@ -198,6 +204,7 @@ impl<T> Default for SharedLists<T> {
             points: Vec::new(),
             results: None,
             invariants: Vec::new(),
+            begun: Vec::new(),
         }
     }
 }
@@ -525,27 +532,75 @@ impl<'t, 'p: 't, 'm, T: Scalar> Places<'t, 'p, 'm, T> {
             None if !places.is_empty() => self.evaluate(at, places, &invariants, &mut from),
             None => {}
         }
+        let mut begun = std::mem::take(&mut self.shared.begun);
+        if leaf.is_none() && !places.is_empty() {
+            self.begin_solves(at, places, &from, &invariants, &mut begun);
+        }
+        let none = Rc::default();
         for (k, &place) in places.iter().enumerate() {
+            let begun = begun.get_mut(k).map(|b| b.take().expect("one per lane"));
+            let from = if begun.is_some() { &none } else { &from };
             let ran = leaf.map(|_| {
                 self.leaf.results[k]
                     .take()
                     .expect("every lane ran the leaf")
             });
             InvariantScope::offer(invariants.get(k).cloned().flatten());
-            let (r, fault) = self.visit(place, (&from, k), |lane, u| {
+            let (r, fault) = self.visit(place, (from, k), |lane, u| {
                 lane.runs += 1;
-                let r = match ran {
-                    Some(r) => r,
-                    None => lane.ex.trial_node(&mut lane.trials, u),
+                let r = match (ran, begun) {
+                    (Some(r), _) => r,
+                    (_, Some((_, Some(fault)))) => return Err(fault),
+                    (_, Some((entry, None))) => match entry {
+                        Ok(entry) => lane.ex.end_solve(&mut lane.trials, u, entry),
+                        Err(e) => Err(e),
+                    },
+                    (None, None) => lane.ex.trial_node(&mut lane.trials, u),
                 };
                 lane.ex.trial_moved(&mut lane.trials, u, r)
             });
             InvariantScope::offer(None);
             self.go_on(place, fault.map_or(r, Err));
         }
+        begun.clear();
+        self.shared.begun = begun;
         invariants.clear();
         self.shared.invariants = invariants;
         self.shared.keep_results(from);
+    }
+
+    /// Where the lanes `places` stand at a solve whose iterations can share
+    /// calls: begins each lane's, on its results of `from` and with its
+    /// `invariants`, and takes their first attempts to the end together. Per
+    /// lane, what the node's entry left, into `begun`, which is empty.
+    fn begin_solves(
+        &mut self,
+        at: At,
+        places: &[usize],
+        from: &Rc<Vec<WideResults>>,
+        invariants: &[Option<InvariantScope>],
+        begun: &mut Vec<Option<BegunSolve>>,
+    ) {
+        let whole = self.lane(places[0]).trials.set.whole;
+        let Some(solve) = self
+            .solve(at, places[0])
+            .filter(|s| !whole && crate::algebraic::iterates_in_lanes(&s.method))
+        else {
+            return;
+        };
+        for (k, &place) in places.iter().enumerate() {
+            InvariantScope::offer(invariants.get(k).cloned().flatten());
+            begun.push(Some(self.visit(place, (from, k), |lane, u| {
+                lane.ex.begin_solve(&mut lane.trials, u)
+            })));
+        }
+        InvariantScope::offer(None);
+        let blocks = crate::algebraic::blocks_in_lanes(&solve.info, &solve.method);
+        let batch = (!self.compact).then_some(self.lanes.len() * blocks);
+        let mut runs: Vec<_> = (self.lanes.iter_mut().flatten())
+            .filter_map(|l| l.ex.started.as_mut()?.newton())
+            .collect();
+        crate::algebraic::newton_lanes(&mut runs, batch);
     }
 
     /// The leaf at child `i` for the lanes `places`, each over its own

@@ -759,6 +759,14 @@ impl Inputs {
 }
 
 impl Request {
+    /// The programs it is a lane of, when its document is at one cell.
+    pub(crate) fn lanes(&self) -> Option<Arc<CellLanes>> {
+        match &self.target {
+            Target::Cells { lanes, .. } => Some(Arc::clone(lanes)),
+            Target::Leaf { .. } => None,
+        }
+    }
+
     /// Whether two requests of one document can be lanes of one call: the
     /// same forcing set and the same values, bit for bit, of the parameters
     /// the document reads.
@@ -3060,14 +3068,28 @@ fn set_round_lane(l: usize) {
     ROUND.with(|r| r.borrow_mut().as_mut().expect("a round").lane = l);
 }
 
-/// `serve` serves the requests of the round, each with its lane.
-fn round_served(
+/// The evaluations `f` makes as requests, none of them made, added to `to`:
+/// what `f` computes from their results is to be thrown away. Not inside a
+/// [`round`].
+pub(crate) fn collect(to: &mut Vec<Request>, f: impl FnOnce()) {
+    let mut f = Some(f);
+    // A round's first pass alone.
+    let _round = first_pass(&[0], None::<std::iter::Empty<usize>>, |_| {
+        (f.take().expect("one lane"))()
+    });
+    ROUND.with(|r| {
+        let mut r = r.borrow_mut();
+        let pending = &mut r.as_mut().expect("a round").lists.pending;
+        to.extend(pending.drain(..).map(|(_, request)| request));
+    });
+}
+
+/// Begins a round and runs its first pass.
+fn first_pass(
     lanes: &[usize],
-    serve: impl FnOnce(&[(usize, Request)], &mut ServeLists),
     direct: Option<impl Iterator<Item = usize>>,
     mut f: impl FnMut(usize),
-) {
-    crate::profile::round(lanes.len());
+) -> EndRound {
     let n = lanes.iter().max().map_or(0, |&l| l + 1);
     let mut lists = ROUND_LISTS
         .with(|l| l.borrow_mut().take())
@@ -3088,11 +3110,23 @@ fn round_served(
             lists,
         });
     });
-    let _round = EndRound;
+    let round = EndRound;
     for &l in lanes {
         set_round_lane(l);
         f(l);
     }
+    round
+}
+
+/// `serve` serves the requests of the round, each with its lane.
+fn round_served(
+    lanes: &[usize],
+    serve: impl FnOnce(&[(usize, Request)], &mut ServeLists),
+    direct: Option<impl Iterator<Item = usize>>,
+    mut f: impl FnMut(usize),
+) {
+    crate::profile::round(lanes.len());
+    let _round = first_pass(lanes, direct, &mut f);
     // Out of the round while they are served: an evaluation may ask for it.
     let take = |r: &mut Option<RoundState>| {
         let lists = &mut r.as_mut().expect("a round").lists;

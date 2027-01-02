@@ -4351,7 +4351,7 @@ struct SolveAt<'b, T: Scalar> {
 
 struct Exec<'a, 's, T: Scalar> {
     /// The solve of the next node, when the direct driver has begun it.
-    started: Option<SolveStart>,
+    started: Option<SolveStart<'a>>,
     sched: &'a Schedule<T>,
     problem: &'a ToyProblem<T>,
     /// The revised initial state used as the default for algebraic solves
@@ -4578,15 +4578,22 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         run: impl FnOnce(SolveAt<'_, T>) -> R,
     ) -> R {
         let s = &self.sched.solves[idx];
-        let initial = self.solve_initial(&s.info.dofs, &s.initial);
-        let warm_start;
+        let (revised, warm_start);
+        let initial = match self.initial_defaults {
+            Some(initial) => {
+                let values = s.info.dofs.iter().map(|&j| initial.at(j));
+                revised = s.entries.start_values(values);
+                &revised[..]
+            }
+            None => &s.initial[..],
+        };
         let warm = if s.warm_initial {
-            Cow::Borrowed(initial.as_ref())
+            initial
         } else {
             warm_start = s
                 .entries
                 .start_values(s.info.dofs.iter().map(|&j| u[j].to_f64()));
-            Cow::Borrowed(&warm_start[..])
+            &warm_start[..]
         };
         // D217: on the run's threads, outside any cell
         // scope of a subcycle's group.
@@ -4618,8 +4625,8 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         };
         let o = run(SolveAt {
             r: &r,
-            warm: &warm,
-            initial: &initial,
+            warm,
+            initial,
         });
         if let Some(at) = &in_place {
             at.restore();
@@ -4629,8 +4636,9 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
 
     /// Begins the solve node `idx` for the lanes' relaxation kernel
     /// ([`crate::algebraic::start_solve`]).
-    fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart {
-        let s = &self.sched.solves[idx];
+    fn start_solve(&self, idx: usize, u: &mut [T], t0: f64, p: &[f64]) -> SolveStart<'a> {
+        let sched: &'a Schedule<T> = self.sched;
+        let s = &sched.solves[idx];
         self.solve_at(idx, u, t0, true, |a| {
             crate::algebraic::start_solve(
                 a.r,
@@ -4674,7 +4682,7 @@ impl<'a, T: Scalar> Exec<'a, '_, T> {
         u: &mut [T],
         t0: f64,
         p: &[f64],
-    ) -> Result<Option<SolveStart>, Error> {
+    ) -> Result<Option<SolveStart<'a>>, Error> {
         if crate::planned::in_cell_scope() {
             return Ok(None);
         }
