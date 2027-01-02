@@ -138,6 +138,41 @@ function _overlapping_profiles(expected_groups; reached)
     return nothing
 end
 
+@testset "whole and batched evaluations share the solve state" begin
+    fixture = joinpath(PFIX, "section_blocks")
+    dir = mktempdir()
+    cp(joinpath(fixture, "newton_block.run.json"), joinpath(dir, "newton_block.run.json"))
+    model = JSON.parsefile(joinpath(fixture, "model.esm"))
+    model["index_sets"]["cell"]["size"] = 10
+    for name in ("T1", "T2")
+        param = model["models"]["Phase"]["variables"][name]
+        param["default"] = repeat(param["default"], 5)
+    end
+    write(joinpath(dir, "model.esm"), JSON.json(model))
+    run = _profile_case(dir, "newton_block")
+    info = only(values(run.prob.algebraic))
+    ops = [run.prob.operators["phase"]]
+    u, p, t = run.u0, run.p, run.tspan[1]
+    blocks, dofs = info.blocks, info.dofs
+    c = PR.solve_cells(info, ops, u, p)
+    @test all(program -> program.cp.lanes.C == 32, c.programs)
+
+    E = PR.SolveEvals()
+    z = u[dofs] .+ 0.5
+    PR.eval_block_residual!(E, c, blocks, ops, dofs, u, z, p, t)
+    @test c.x[dofs] == z
+    c.x[dofs] .= NaN
+    PR.block_residual_jacobian(c, blocks, collect(eachindex(blocks)), ops, dofs, u, z, p, t)
+    @test c.x[dofs] == z
+
+    # Change 35 of 40 blocks so the partial evaluation has batches of 32 and 3.
+    for block in blocks[1:35]
+        z[first(block)] += 0.25
+    end
+    g = PR.eval_block_residual!(E, c, blocks, ops, dofs, u, z, p, t)
+    @test g == PR.residual_at(ops, dofs, u, z, p, t)
+end
+
 @testset "run profile (D247)" begin
     profile_reset!()
     @test profile_report()["run"]["runs"] == 0

@@ -655,11 +655,17 @@ end
 SolveOutcome(z, ok, it, rec, lower, upper, degenerate) =
     SolveOutcome(z, ok, it, rec, lower, upper, degenerate, Vector{Float64}[])
 
-"""`G(z)`: the residuals of `ops` at the model state `u` with its unknowns `dofs` set to `z` (§15.1)."""
-function residual_at(ops, dofs, u, z, p, t)
-    _state_owned(u) && return _owned_residual_at(ops, dofs, u, z, p, t)
+function _residual_state(u, dofs, z, scratch)
+    scratch === nothing || return _place_z!(scratch, dofs, z)
     x = copy(u)
     x[dofs] = z
+    return x
+end
+
+"""`G(z)`: the residuals of `ops` at the model state `u` with its unknowns `dofs` set to `z` (§15.1)."""
+function residual_at(ops, dofs, u, z, p, t; scratch = nothing)
+    _state_owned(u) && return _owned_residual_at(ops, dofs, u, z, p, t)
+    x = _residual_state(u, dofs, z, scratch)
     out = zeros(length(u))
     for op in ops
         rhs!(op, out, x, p, t)
@@ -789,9 +795,9 @@ function _one_document(ops, F, p)
 end
 
 """`G(z)` (§15.1), from the invocation's last evaluation when it was at `z` and `p` (D245)."""
-function eval_residual!(E::SolveEvals, ops, dofs, u, z, p, t)
+function eval_residual!(E::SolveEvals, ops, dofs, u, z, p, t; scratch = nothing)
     _evals_at(E, z) && E.g !== nothing && return copy(E.g)
-    g = residual_at(ops, dofs, u, z, p, t)
+    g = residual_at(ops, dofs, u, z, p, t; scratch)
     _evals_keep!(E, z, copy(g), nothing)
     return g
 end
@@ -897,7 +903,7 @@ function jac!(op::PlannedOperator, out::EntryJacobian, u, p, t)
 end
 
 """`G_z` over the unknowns, as entries `(row, col) => value` by position."""
-function residual_jacobian(ops, dofs, u, z, p, t)
+function residual_jacobian(ops, dofs, u, z, p, t; scratch = nothing)
     J = EntryJacobian(Dict(d => i for (i, d) in enumerate(dofs)), Dict{Tuple{Int, Int}, Float64}())
     if _state_owned(u)
         with_z(u, dofs, z) do x
@@ -907,8 +913,7 @@ function residual_jacobian(ops, dofs, u, z, p, t)
         end
         return J.A
     end
-    x = copy(u)
-    x[dofs] = z
+    x = _residual_state(u, dofs, z, scratch)
     for op in ops
         jac!(op, J, x, p, t)
     end
@@ -1029,7 +1034,7 @@ function eval_block_residual!(E::SolveEvals, c::SolveCells, blocks, ops, dofs, u
     g = known ? copy(lastg) : zeros(length(z))
     sel = known ? _changed_blocks(blocks, lastz, z) : collect(eachindex(blocks))
     isempty(sel) && return g
-    _whole_solve(c, sel) && return eval_residual!(E, ops, dofs, u, z, p, t)
+    _whole_solve(c, sel) && return eval_residual!(E, ops, dofs, u, z, p, t; scratch = c.x)
     op = only(ops)::PlannedOperator
     perm = op.rhs.perm
     with_z(u, dofs, z; scratch = c.x) do x
@@ -1053,7 +1058,7 @@ end
 
 """The entries of [`residual_jacobian`](@ref) in the rows of the blocks `sel`, evaluated at their cells only (D256)."""
 function block_residual_jacobian(c::SolveCells, blocks, sel::Vector{Int}, ops, dofs, u, z, p, t; any_order = false)
-    _whole_solve(c, sel) && return residual_jacobian(ops, dofs, u, z, p, t)
+    _whole_solve(c, sel) && return residual_jacobian(ops, dofs, u, z, p, t; scratch = c.x)
     bc, op = c.bc, only(ops)::PlannedOperator
     J = EntryJacobian(Dict{Int, Int}(), Dict{Tuple{Int, Int}, Float64}())
     entries = lock(bc.lock) do
