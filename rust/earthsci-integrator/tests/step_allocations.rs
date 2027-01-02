@@ -8,13 +8,19 @@
 //! takes the steps again and prints the functions that made the calls, by
 //! their backtraces: a help to find them, which varies with the build.
 //!
+//! The last count is of a real column, whose plan, documents and values are in
+//! `data/real_column` (its README says where they are from). The stored plan is
+//! an input: nothing here compares it with what the planner writes today. When
+//! the runtime can no longer load or run it, [`plan_the_real_column`] makes it
+//! again.
+//!
 //! The calls are counted by this program's allocator, on the thread that runs
-//! the test, so this file holds one test.
+//! the test, so this file holds one test besides those run by name.
 
 use earthsci_integrator::debug_checks;
 use earthsci_integrator::forcing::DataOptions;
 use earthsci_integrator::lifted::{
-    load_lifted_plan_files_with_array_inputs, LiftedSpec, StepCells,
+    load_lifted_plan_files_with_array_inputs, LiftedSpec, StepCells, StepInputs,
 };
 use earthsci_integrator::schedule::locate_stats;
 use earthsci_integrator_planner::astdiff::AstDiffBands;
@@ -24,11 +30,23 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::backtrace::Backtrace;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The most calls of a step after the first, for each of [`Substeps`], with one
 /// column at a time and with all of them together.
 const STILL_MADE: [[usize; 2]; 4] = [[3197, 3101], [7314, 7220], [13017, 12865], [18732, 18686]];
+
+/// The same for the real column, one at a time.
+const REAL_COLUMN_STILL_MADE: usize = 23315;
+
+/// What to do when the stored plan of the real column cannot be used.
+const PLAN_AGAIN: &str = "The stored plan of the real column cannot be used. If the plan \
+    format has changed, make the plan again from the documents beside it with\n\n    \
+    cargo test --release -p earthsci-integrator --test step_allocations -- \
+    --ignored --exact plan_the_real_column\n\n(in `rust/`; about a minute), run this \
+    test again in an unoptimized build with `-- --ignored --nocapture --exact \
+    a_real_column_makes_no_more_allocator_calls_than_it_may`, and set \
+    REAL_COLUMN_STILL_MADE to the calls it prints. The reason was";
 
 /// How the levels' substeps are made.
 #[derive(Clone, Copy, PartialEq)]
@@ -315,17 +333,19 @@ fn run_config(substeps: Substeps) -> Value {
 
 /// Count one step between the first input callbacks of steps two and three.
 /// When `named`, also report the functions that made the calls.
+/// `fill` gives a step's values of `inputs` without a call to the allocator.
 fn calls(
     spec: &mut LiftedSpec<f64>,
+    inputs: &StepInputs,
+    mut fill: impl FnMut(&StepCells, &mut [f64]),
     chunk: usize,
     named: bool,
-) -> (usize, BTreeMap<String, usize>) {
+) -> Result<(usize, BTreeMap<String, usize>), String> {
     spec.set_chunk(chunk);
-    let inputs = spec.step_inputs(&["Salt.supply".to_string()]).unwrap();
     let mut measured = None;
     let mut next_step = 0;
     let run = spec.run_with(
-        &inputs,
+        inputs,
         // Asked for the values of a chunk just before the chunk's step.
         |at: &StepCells, rows| {
             if at.cells.start == 0 {
@@ -341,14 +361,85 @@ fn calls(
                     measured = Some((CALLS.with(Cell::get), callers));
                 }
             }
-            // Each step has other values, and the columns have the same.
-            rows.fill(0.1 + 0.01 * at.step as f64);
+            fill(at, rows);
             Ok(())
         },
         |_, _, _| Ok(()),
     );
-    run.unwrap();
-    measured.expect("missing complete step after warmup")
+    COUNTED.with(|c| c.set(false));
+    run.map_err(|e| e.to_string())?;
+    Ok(measured.expect("missing complete step after warmup"))
+}
+
+/// The functions that made `calls`, the most first.
+fn listed(callers: BTreeMap<String, usize>) -> String {
+    let mut callers: Vec<_> = callers.into_iter().collect();
+    callers.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let lines = callers.iter().map(|(f, n)| format!("{n:7} {f}\n"));
+    format!(
+        "They are made by, as this build names them:\n{}",
+        lines.collect::<String>()
+    )
+}
+
+fn real_column(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/real_column");
+    dir.join(name)
+}
+
+fn stored(name: &str) -> Value {
+    let packed = std::fs::read(real_column(name)).unwrap();
+    serde_json::from_slice(&zstd::decode_all(&packed[..]).unwrap()).unwrap()
+}
+
+/// The real column, the values it starts from, and the arrays that each of its
+/// steps is given, the same ones, as a host model would.
+fn load_real_column() -> Result<(LiftedSpec<f64>, Value, StepInputs, Vec<f64>), String> {
+    let plan: BTreeMap<String, String> = serde_json::from_value(stored("plan.json.zst")).unwrap();
+    let files = plan.into_iter().map(|(f, text)| (f, text.into_bytes()));
+    let column = stored("column.json.zst");
+    let arrays: Vec<String> = serde_json::from_value(column["arrays"].clone()).unwrap();
+    let data = DataOptions::default();
+    let loaded = load_lifted_plan_files_with_array_inputs(&files.collect(), &data, &arrays);
+    let loaded = loaded.map_err(|e| e.to_string())?;
+    let spec = LiftedSpec::new(loaded, None).map_err(|e| e.to_string())?;
+    assert_eq!((spec.cells(), spec.steps()), (1, STEPS));
+    let given = arrays
+        .iter()
+        .map(|a| (a.clone(), column["values"][a].clone()));
+    let steps = json!(vec![[Value::Object(given.collect())]; STEPS]);
+    let (inputs, mut fill) = spec.step_values(&steps).map_err(|e| e.to_string())?;
+    let mut row = vec![0.0; inputs.width()];
+    let first = StepCells {
+        step: 0,
+        t: 0.0,
+        cells: 0..1,
+    };
+    fill(&first, &mut row)?;
+    drop(fill);
+    Ok((spec, json!([column["values"]]), inputs, row))
+}
+
+/// Not a test: plans the documents of the real column again and stores the
+/// plan, for when the plan format has changed.
+#[ignore = "writes the stored plan of the real column"]
+#[test]
+fn plan_the_real_column() {
+    let case = stored("case.json.zst");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("step_allocations/real_column");
+    for (name, document) in case["documents"].as_object().unwrap() {
+        let to = dir.join(name);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, document.as_str().unwrap()).unwrap();
+    }
+    let run = dir.join(case["run"].as_str().unwrap());
+    let files = plan(&run, &Options::default(), &AstDiffBands).unwrap();
+    let files = files.files().unwrap().into_iter();
+    let files: BTreeMap<String, String> = files
+        .map(|(name, bytes)| (name, String::from_utf8(bytes).unwrap()))
+        .collect();
+    let packed = zstd::encode_all(&serde_json::to_vec(&files).unwrap()[..], 19).unwrap();
+    std::fs::write(real_column("plan.json.zst"), packed).unwrap();
 }
 
 // An optimized build may leave out calls, so it has other numbers.
@@ -403,30 +494,65 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
         )
         .unwrap();
         let mut spec = LiftedSpec::new(loaded, Some(&[STEPS as f64])).unwrap();
+        let inputs = spec.step_inputs(&["Salt.supply".to_string()]).unwrap();
+        // Each step has other values, and the columns have the same.
+        let fill = |at: &StepCells, rows: &mut [f64]| rows.fill(0.1 + 0.01 * at.step as f64);
+        let mut calls = |chunk, named| calls(&mut spec, &inputs, fill, chunk, named).unwrap();
         let (crossed, ..) = locate_stats();
         for (chunk, may) in [1, COLUMNS].into_iter().zip(may_make) {
             if substeps == Substeps::LocatedTrials {
                 // Its levels share calls of a size that depends on the step:
                 // the memory for each size is made when it is first met.
-                calls(&mut spec, chunk, false);
+                calls(chunk, false);
             }
-            let (made, _) = calls(&mut spec, chunk, false);
+            let (made, _) = calls(chunk, false);
             let what = format!(
                 "substeps {how}, {chunk} columns at a time: {made} calls in a step, and it may make {may}"
             );
             println!("{what}");
             if made > may {
-                let (_, callers) = calls(&mut spec, chunk, true);
-                let mut callers: Vec<_> = callers.into_iter().collect();
-                callers.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-                wrong += &format!("{what}. They are made by, as this build names them:\n");
-                for (f, n) in callers {
-                    wrong += &format!("{n:7} {f}\n");
-                }
+                let (_, callers) = calls(chunk, true);
+                wrong += &format!("{what}. {}", listed(callers));
             }
         }
         let located = locate_stats().0 > crossed;
         assert_eq!(located, substeps == Substeps::LocatedTrials, "{how}");
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same for a real column in rule mode, in a test that CI runs by name,
+/// because it takes minutes in an unoptimized build.
+///
+/// It takes one run before the one it counts. In that run's first step most of
+/// the programs for calls of several lanes are built, in the second EarthSciAST
+/// decodes the instructions that it has run once, and a later step may meet a
+/// size of call for the first time. Each happens once per program and thread,
+/// however long the run is. They are still calls after a run's first step,
+/// which the rule at the top of this file forbids, and this count leaves them
+/// out.
+#[ignore = "takes minutes; CI runs it by name"]
+#[test]
+fn a_real_column_makes_no_more_allocator_calls_than_it_may() {
+    if !cfg!(debug_assertions) {
+        panic!("needs an unoptimized build");
+    }
+    let (mut spec, start, inputs, row) =
+        load_real_column().unwrap_or_else(|e| panic!("{PLAN_AGAIN}: {e}"));
+    let fill = |_: &StepCells, rows: &mut [f64]| rows.copy_from_slice(&row);
+    let mut calls = |named| {
+        let set = spec.set_all(&start).map_err(|e| e.to_string());
+        let counted = set.and_then(|()| calls(&mut spec, &inputs, fill, 1, named));
+        counted.unwrap_or_else(|e| panic!("{PLAN_AGAIN}: {e}"))
+    };
+    calls(false);
+    let (made, _) = calls(false);
+    let what =
+        format!("a real column: {made} calls in a step, and it may make {REAL_COLUMN_STILL_MADE}");
+    println!("{what}");
+    assert!(
+        made <= REAL_COLUMN_STILL_MADE,
+        "{what}. {}",
+        listed(calls(true).1)
+    );
 }

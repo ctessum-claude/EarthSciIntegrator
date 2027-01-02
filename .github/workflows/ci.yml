@@ -253,6 +253,23 @@ jobs:
           path: rust-m2-results/
           if-no-files-found: ignore
 
+  # The allocator calls of a step of a real column: minutes in an unoptimized
+  # build, so not in the job of the suite.
+  rust-real-column:
+    needs: approve
+    name: Rust (allocator calls of a real column)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: real-column
+      - run: cargo test --manifest-path rust/Cargo.toml --locked -p earthsci-integrator --test step_allocations -- --ignored --nocapture --exact a_real_column_makes_no_more_allocator_calls_than_it_may
+
   # The whole-step XLA backend (feature `xla`, D202): the `xla` crate links
   # a prebuilt `xla_extension` release, fetched here and checked against its
   # SHA-256. Match the extension version supported by the locked `xla`
