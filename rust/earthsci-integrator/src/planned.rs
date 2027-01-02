@@ -3075,16 +3075,17 @@ impl HeldState {
             Some((sc, cells)) => CellScope::enter(Arc::clone(&sc.sets), Arc::clone(cells)),
             None => whole_domain(),
         };
-        let mut buf = self.pool.take(self.slots.iter().map(|s| s.1));
+        let mut values = self.pool.take(self.slots.iter().map(|s| s.1));
+        let to = values.unshared();
         self.values.eval_resolved_scope(u, p, t, scope, |du| {
-            for (k, (to, &(off, len))) in buf.vals.iter_mut().zip(&self.slots).enumerate() {
+            for (k, (to, &(off, len))) in to.iter_mut().zip(&self.slots).enumerate() {
                 match at.as_ref().and_then(|at| at[k].as_ref()) {
                     Some(es) => es.iter().for_each(|&e| to[e] = du[off + e]),
                     None => to.copy_from_slice(&du[off..off + len]),
                 }
             }
         })?;
-        Ok(crate::forcing::HeldSampled { buf, at })
+        Ok(crate::forcing::HeldSampled { values, at })
     }
 
     /// Where each held observed's state is in the program `prog`.

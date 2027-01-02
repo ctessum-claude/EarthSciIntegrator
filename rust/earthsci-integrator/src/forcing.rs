@@ -29,7 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The step a call belongs to (§8.4.1): it starts at `start` and is `h`
 /// long. The leaf that takes the step says which it is
@@ -89,6 +89,21 @@ pub(crate) struct HoldMasks {
     /// The located regimes (`tolerance.locate`, D212), when there are some.
     located: Option<Arc<[String]>>,
     by_id: std::sync::RwLock<HashMap<usize, HoldMask>>,
+    /// The emptied maps of ended trials' values, for the next trials.
+    spare: Mutex<Vec<HashMap<usize, HeldValues>>>,
+}
+
+impl Drop for TrialHolds {
+    fn drop(&mut self) {
+        let mut values = std::mem::take(&mut self.values);
+        values.clear();
+        unpoisoned(&self.masks.spare).push(values);
+    }
+}
+
+/// What `m` guards, also after a thread panicked with it.
+fn unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl std::fmt::Debug for HoldMasks {
@@ -115,6 +130,7 @@ impl HoldMasks {
             names,
             located,
             by_id: std::sync::RwLock::new(HashMap::new()),
+            spare: Mutex::default(),
         }
     }
 
@@ -162,12 +178,13 @@ impl TrialHoldScope {
     /// `preset` (spec/methods.md §18.6, D212) held at the values given there
     /// instead of their first samples.
     pub(crate) fn enter_with(masks: Arc<HoldMasks>, preset: Arc<Preset>) -> TrialHoldScope {
+        let values = unpoisoned(&masks.spare).pop().unwrap_or_default();
         TrialHoldScope {
             prev: TRIAL.with(|c| {
                 c.replace(Some(TrialHolds {
                     masks,
                     preset,
-                    values: HashMap::new(),
+                    values,
                 }))
             }),
         }
@@ -209,7 +226,7 @@ impl TrialHoldScope {
                 if let Some(preset) = preset.filter(|p| !p.values.is_empty()) {
                     for (i, (n, at)) in names.iter().zip(mask.located.iter()).enumerate() {
                         let Some(k) = *at else { continue };
-                        let (size, len) = (preset.size(k), v.buf.vals[i].len());
+                        let (size, len) = (preset.size(k), v.values[i].len());
                         if size != len {
                             return Err(format!(
                                 "the located regime {n} has {size} values in the switching document and {len} as a held input"
@@ -219,7 +236,7 @@ impl TrialHoldScope {
                             None => v.pin(i, &preset.values[k]),
                             Some(h) => {
                                 for (&e, &x) in h.elements[k].iter().zip(&preset.values[k]) {
-                                    v.buf.vals[i][e] = x;
+                                    v.values.unshared()[i][e] = x;
                                 }
                             }
                         }
@@ -264,14 +281,14 @@ pub(crate) type GroupElements = Arc<Vec<Option<Vec<usize>>>>;
 /// A held operator's sample before it is shared, with the elements it is
 /// defined at: a group's, or every one.
 pub(crate) struct HeldSampled {
-    pub(crate) buf: HeldBuffer,
+    pub(crate) values: HeldValues,
     pub(crate) at: Option<GroupElements>,
 }
 
 impl HeldSampled {
     /// Sets the input `i` to `from`, where the sample is defined.
     fn pin(&mut self, i: usize, from: &[f64]) {
-        let to = &mut self.buf.vals[i];
+        let to = &mut self.values.unshared()[i];
         match self.at.as_ref().and_then(|at| at[i].as_ref()) {
             Some(es) => es.iter().for_each(|&e| to[e] = from[e]),
             None => {
@@ -284,7 +301,7 @@ impl HeldSampled {
 
 impl From<HeldSampled> for HeldValues {
     fn from(s: HeldSampled) -> Self {
-        HeldValues(Rc::new(s.buf))
+        s.values
     }
 }
 
@@ -417,38 +434,39 @@ impl Drop for StageHoldScope {
 /// written into a buffer lent by its operator and given back when the
 /// last holder drops it, and costs nothing the length of the domain.
 #[derive(Clone)]
-pub(crate) struct HeldValues(Rc<HeldBuffer>);
-
-pub(crate) struct HeldBuffer {
-    pub(crate) vals: Vec<Vec<f64>>,
+pub(crate) struct HeldValues {
+    /// `None` only once dropped.
+    vals: Option<Arc<Vec<Vec<f64>>>>,
     pool: Option<Arc<HeldPool>>,
 }
 
 /// The buffers a held operator lends its groups' samples: as many as were
-/// ever held at once.
+/// ever held at once. None of them has another holder.
 #[derive(Default)]
-pub(crate) struct HeldPool(std::sync::Mutex<Vec<Vec<Vec<f64>>>>);
+pub(crate) struct HeldPool(Mutex<Vec<Arc<Vec<Vec<f64>>>>>);
 
 impl HeldPool {
-    /// A buffer for inputs of the lengths `lens`, its values unspecified.
-    pub(crate) fn take(self: &Arc<Self>, lens: impl Iterator<Item = usize>) -> HeldBuffer {
-        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        let mut vals = kept.unwrap_or_else(|| lens.map(|n| vec![0.0; n]).collect());
-        if let Some(left) = crate::planned::unspecified() {
-            vals.iter_mut().for_each(|v| v.fill(left));
-        }
-        HeldBuffer {
-            vals,
+    /// A buffer for inputs of the lengths `lens`, which nothing else holds
+    /// yet, its values unspecified.
+    pub(crate) fn take(self: &Arc<Self>, lens: impl Iterator<Item = usize>) -> HeldValues {
+        let kept = unpoisoned(&self.0).pop();
+        let mut lent = HeldValues {
+            vals: Some(kept.unwrap_or_else(|| Arc::new(lens.map(|n| vec![0.0; n]).collect()))),
             pool: Some(Arc::clone(self)),
+        };
+        if let Some(left) = crate::planned::unspecified() {
+            lent.unshared().iter_mut().for_each(|v| v.fill(left));
         }
+        lent
     }
 }
 
-impl Drop for HeldBuffer {
+impl Drop for HeldValues {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.take() {
-            let vals = std::mem::take(&mut self.vals);
-            pool.0.lock().unwrap_or_else(|e| e.into_inner()).push(vals);
+        if let (Some(pool), Some(mut vals)) = (self.pool.take(), self.vals.take()) {
+            if Arc::get_mut(&mut vals).is_some() {
+                unpoisoned(&pool.0).push(vals);
+            }
         }
     }
 }
@@ -456,23 +474,27 @@ impl Drop for HeldBuffer {
 impl HeldValues {
     /// The values to write to, copied first when another holder has them.
     pub(crate) fn unshared(&mut self) -> &mut [Vec<f64>] {
-        if Rc::get_mut(&mut self.0).is_none() {
+        if self.vals.as_mut().and_then(Arc::get_mut).is_none() {
             *self = self.to_vec().into();
         }
-        &mut Rc::get_mut(&mut self.0).expect("unshared").vals
+        let vals = self.vals.as_mut().expect("held until dropped");
+        Arc::get_mut(vals).expect("unshared")
     }
 }
 
 impl std::ops::Deref for HeldValues {
     type Target = [Vec<f64>];
     fn deref(&self) -> &[Vec<f64>] {
-        &self.0.vals
+        self.vals.as_ref().expect("held until dropped")
     }
 }
 
 impl From<Vec<Vec<f64>>> for HeldValues {
     fn from(vals: Vec<Vec<f64>>) -> Self {
-        HeldValues(Rc::new(HeldBuffer { vals, pool: None }))
+        HeldValues {
+            vals: Some(Arc::new(vals)),
+            pool: None,
+        }
     }
 }
 
@@ -480,7 +502,7 @@ impl From<Vec<Vec<f64>>> for HeldValues {
 /// and, inside a `split_explicit` stage, each lagged operator's lagged
 /// values at the start of the last substep (D177).
 #[derive(Clone, Default)]
-pub(crate) struct StepHolds(Rc<RefCell<HeldBuffers>>);
+pub(crate) struct StepHolds(Arc<Mutex<HeldBuffers>>);
 
 #[derive(Default)]
 struct HeldBuffers {
@@ -492,17 +514,28 @@ struct HeldBuffers {
 }
 
 impl StepHolds {
+    /// These holds emptied, with their memory, for another invocation;
+    /// `None` when they have another holder.
+    pub(crate) fn emptied(mut self) -> Option<StepHolds> {
+        let held = Arc::get_mut(&mut self.0)?;
+        let held = held.get_mut().unwrap_or_else(|e| e.into_inner());
+        held.values.clear();
+        held.last.clear();
+        held.sets.clear();
+        Some(self)
+    }
+
     pub(crate) fn get(&self, id: usize) -> Option<HeldValues> {
-        self.0.borrow().values.get(&id).cloned()
+        unpoisoned(&self.0).values.get(&id).cloned()
     }
 
     /// The lagged values sampled at the start of the last substep (D177).
     pub(crate) fn last(&self, id: usize) -> Option<HeldValues> {
-        self.0.borrow().last.get(&id).cloned()
+        unpoisoned(&self.0).last.get(&id).cloned()
     }
 
     pub(crate) fn set_last(&self, id: usize, values: HeldValues) {
-        self.0.borrow_mut().last.insert(id, values);
+        unpoisoned(&self.0).last.insert(id, values);
     }
 
     /// The native forcing set carrying these held values over this base
@@ -513,19 +546,18 @@ impl StepHolds {
         epoch: u64,
         fill: impl FnOnce() -> Result<ForcingSet, String>,
     ) -> Result<ForcingSet, String> {
-        let mut held = self.0.borrow_mut();
-        if let Some((e, fs)) = held.sets.get(&id) {
+        if let Some((e, fs)) = unpoisoned(&self.0).sets.get(&id) {
             if *e == epoch {
                 return Ok(fs.clone());
             }
         }
         let fs = fill()?;
-        held.sets.insert(id, (epoch, fs.clone()));
+        unpoisoned(&self.0).sets.insert(id, (epoch, fs.clone()));
         Ok(fs)
     }
 
     pub(crate) fn set(&self, id: usize, values: Option<HeldValues>) {
-        let mut held = self.0.borrow_mut();
+        let mut held = unpoisoned(&self.0);
         held.sets.remove(&id);
         match values {
             Some(v) => {
@@ -1517,6 +1549,41 @@ mod tests {
     /// §8.4.1: a call takes the epoch its `t` falls in; a stage at exactly
     /// a later boundary takes the new epoch for a two-record parameter and
     /// the old one for a one-record parameter; `t_f`'s epoch is the last.
+    /// A later sample takes the buffer that an earlier one's last holder gave
+    /// back, and never one that is still held.
+    #[test]
+    fn samples_lend_one_buffer_after_another() {
+        let pool = Arc::new(HeldPool::default());
+        let lens = || [2, 1].into_iter();
+        let mut first = pool.take(lens());
+        first.unshared()[0][1] = 3.0;
+        let at = first.as_ptr();
+        let held = first.clone();
+        drop(first);
+        let second = pool.take(lens());
+        assert_ne!(second.as_ptr(), at);
+        assert_eq!(held[0][1], 3.0);
+        drop(held);
+        assert_eq!(pool.take(lens()).as_ptr(), at);
+    }
+
+    /// An invocation's holds are emptied for the next one only when nothing
+    /// else holds them, and give their samples back.
+    #[test]
+    fn holds_are_emptied_by_their_last_holder() {
+        let pool = Arc::new(HeldPool::default());
+        let holds = StepHolds::default();
+        let sample = pool.take([1].into_iter());
+        let at = sample.as_ptr();
+        holds.set(7, Some(sample));
+        let other = holds.clone();
+        assert!(holds.emptied().is_none());
+        assert!(other.get(7).is_some());
+        let kept = other.emptied().expect("one holder");
+        assert!(kept.get(7).is_none());
+        assert_eq!(pool.take([1].into_iter()).as_ptr(), at);
+    }
+
     #[test]
     fn epoch_selection() {
         let f = |x: f64| {

@@ -1361,6 +1361,12 @@ impl<T: Scalar> LeafSpec<T> {
         let mut frozen = std::mem::take(&mut w.frozen);
         frozen.clear();
         let frozen = RefCell::new(frozen);
+        let ops = || self.ops.iter().chain(&self.frozen);
+        // Inside a split_explicit stage (D176) the held inputs are the ones
+        // the node evaluated at the stage's predictor.
+        let holds = ops().any(|o| o.holds()).then(|| {
+            StageHoldScope::current().unwrap_or_else(|| w.holds.take().unwrap_or_default())
+        });
         Bound {
             leaf: self,
             w: RefCell::new(Some(w)),
@@ -1368,14 +1374,7 @@ impl<T: Scalar> LeafSpec<T> {
             step: Cell::new(None),
             frozen,
             stage_constant: None,
-            holds: self
-                .ops
-                .iter()
-                .chain(&self.frozen)
-                .any(|o| o.holds())
-                // Inside a split_explicit stage (D176) the held inputs are
-                // the ones the node evaluated at the stage's predictor.
-                .then(|| StageHoldScope::current().unwrap_or_default()),
+            holds,
         }
     }
 
@@ -3255,6 +3254,8 @@ pub struct BoundWork<T> {
     /// [`Bound::freeze`].
     frozen: Vec<T>,
     frozen_k: Vec<T>,
+    /// The emptied storage of [`Bound::holds`], once an invocation had its own.
+    holds: Option<StepHolds>,
     /// Per operator, the cached Jacobian storage and offsets for this leaf.
     jac: Vec<OperatorJacWork<T>>,
 }
@@ -3284,6 +3285,7 @@ impl<T: Scalar> BoundWork<T> {
             saved: Vec::new(),
             frozen: Vec::new(),
             frozen_k: Vec::new(),
+            holds: None,
             jac: leaf
                 .ops
                 .iter()
@@ -3332,6 +3334,9 @@ impl<T: Scalar> Drop for Bound<'_, T> {
     fn drop(&mut self) {
         if let Some(mut w) = self.w.get_mut().take() {
             w.frozen = std::mem::take(self.frozen.get_mut());
+            if let Some(holds) = self.holds.take().and_then(StepHolds::emptied) {
+                w.holds = Some(holds);
+            }
             if let Ok(mut v) = self.leaf.bound_work.lock() {
                 v.push(w);
             }
