@@ -32,7 +32,7 @@ from .cases import (
     recording,
     skipped_construct,
 )
-from .checks import check_case, configuration_path, gradient_refusal, reason_not_made
+from .checks import check_case, gradient_refusal, reason_not_made
 
 
 def result_paths(case: Case, out: str | PathLike[str]) -> tuple[Path, Path]:
@@ -48,9 +48,6 @@ def run_case(
 ) -> ForwardRun:
     """Run a case and write `<case id>.json` and its tape to the directory `out`.
 
-    The schema of a result file has no place for the device and the `rounding`
-    (spec/device.md §14.2), so they are in a file beside it, `configuration_path`.
-
     The result of a case that asks for a gradient has the functional and its gradient, if this
     runtime implements the adjoint.
 
@@ -58,8 +55,7 @@ def run_case(
     after a case that is skipped or fails. A run that fails raises `RunError`.
     """
     result_path, tape_path = result_paths(case, out)
-    configuration = configuration_path(case, out)
-    for path in (result_path, tape_path, configuration):
+    for path in (result_path, tape_path):
         path.unlink(missing_ok=True)
     spec, made = build_case(case, options=recording(case, rounding), plans=plans), None
     for sink in spec.config.output.sinks if spec.config.output is not None else ():
@@ -83,8 +79,6 @@ def run_case(
         derivative = made.functional, {"u0": u0, "p": _matched(made, spec, case)}
     write_result(result, case.id, result_path, derivative=derivative)
     write_tape(tape, tape_path)
-    computed = {"case": case.id, "device": result.device, "rounding": result.rounding}
-    configuration.write_text(json.dumps(computed) + "\n", encoding="utf-8")
     return result
 
 
@@ -176,8 +170,7 @@ def check_cases(suite: Suite, cases: Sequence[Case], out: Path, plans: Plans | N
             stray = result_path.exists()
             report(not stray, case, f"skipped for {construct}" + ", but has a result file" * stray)
             continue
-        files = result_path, tape_path, configuration_path(case, out)
-        if missing := [path.name for path in files if not path.exists()]:
+        if missing := [path.name for path in (result_path, tape_path) if not path.exists()]:
             report(False, case, f"no {' and no '.join(missing)} in {out}")
             continue
         if errors := schema_errors(result_path, suite.result_schema):
