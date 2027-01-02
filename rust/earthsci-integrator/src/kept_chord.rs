@@ -215,7 +215,14 @@ mod tests {
 
     #[test]
     fn a_scope_leaves_its_memory_and_no_matrix_to_the_next() {
-        let spare = || SPARE.with(|s| (s.borrow().0.len(), s.borrow().1.len()));
+        let spare = || {
+            SPARE.with(|s| {
+                let s = s.borrow();
+                let mut rows: Vec<_> = s.1.iter().map(|r| (r.as_ptr(), r.capacity())).collect();
+                rows.sort_unstable();
+                (s.0.len(), rows)
+            })
+        };
         let step = || {
             let scope = KeptChordScope::enter();
             assert!(!any("s") && first("s").is_none());
@@ -233,5 +240,6 @@ mod tests {
         step();
         assert_eq!(spare(), after_one);
         assert_eq!(after_one.0, 1);
+        assert!(!after_one.1.is_empty());
     }
 }

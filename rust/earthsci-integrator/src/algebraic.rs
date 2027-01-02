@@ -4233,8 +4233,8 @@ struct NewtonWork {
 
 impl Refilled for Box<NewtonWork> {}
 
-/// The cells of evaluations at some blocks, as a scope holds them: one list
-/// for each length met, filled again once no scope has it.
+/// Keep a few recurring selection lengths. Keeping every length could
+/// retain a quadratic number of indices as blocks converge independently.
 #[derive(Default)]
 struct ScopeCells {
     flat: Vec<i32>,
@@ -4242,11 +4242,16 @@ struct ScopeCells {
 }
 
 impl ScopeCells {
+    const LIMIT: usize = 4;
+
     fn of(&mut self, cells: impl Iterator<Item = i32>) -> Arc<[i32]> {
         refill(&mut self.flat, cells);
         let flat = &self.flat[..];
         let at = self.shared.iter().position(|c| c.len() == flat.len());
         let at = at.unwrap_or_else(|| {
+            if self.shared.len() == Self::LIMIT {
+                self.shared.remove(0);
+            }
             self.shared.push(Arc::from(flat));
             self.shared.len() - 1
         });
@@ -6217,6 +6222,7 @@ fn solve_from<T: Scalar>(
         if !started.1 && crate::kept_chord::any(id) {
             // D310: an attempt that failed on a kept Jacobian is taken once
             // more with its own, before any recover step.
+            ev.z = started.0;
             first(ev, HeldChord::Fresh(id))?
         } else {
             started
@@ -8026,6 +8032,79 @@ mod held_references {
 #[cfg(test)]
 mod kept_buffers {
     use super::*;
+
+    #[test]
+    fn varying_selection_lengths_keep_bounded_cell_storage() {
+        let mut cells = ScopeCells::default();
+        let held = cells.of(0..1);
+        for n in 2..=64 {
+            assert!(cells.of(0..n).iter().copied().eq(0..n));
+            assert!(cells.shared.len() <= ScopeCells::LIMIT);
+        }
+        assert_eq!(&*held, &[0]);
+    }
+
+    #[test]
+    fn fresh_chord_retry_keeps_iterate_allocations() {
+        let info = AlgebraicInfo {
+            dofs: vec![0],
+            names: vec!["z".into()],
+            lower: vec![None],
+            upper: vec![None],
+            ..AlgebraicInfo::concat(&[])
+        };
+        let method = SolveMethod::from_json(
+            &serde_json::json!({"newton": {"chord": "subcycle"},
+                "converged": {"residual": 1e-12}, "maxiter": 1}),
+            "decay",
+        )
+        .unwrap();
+        let r = SolveResidual::<f64> {
+            ops: &[Arc::new(crate::toy::Decay)],
+            dofs: &[0],
+            u: SolveState::Values(&[1.0]),
+            t: 0.0,
+            team: None,
+        };
+        let node = SolveEntries::new(1);
+        let scope = crate::kept_chord::KeptChordScope::enter();
+        let solve = |rate| {
+            let out = run_solve_with_entries(
+                &r,
+                Some(&node),
+                &info,
+                &[rate, 0.0],
+                &[],
+                &method,
+                &[1.0],
+                &[1.0],
+                "decay",
+                None,
+            )
+            .unwrap();
+            assert!(out.ok && out.z == [0.0]);
+            scope.accept();
+        };
+        solve(1.0);
+        solve(1.0);
+        solve(1.0);
+        // An accepted step swaps the iterate with next[0].
+        let buffers = || {
+            let ev = node.evals.0.lock().unwrap();
+            let work = node.newton.0.lock().unwrap();
+            let mut ptrs = [
+                ev[0].z.as_ptr(),
+                work[0].z.as_ptr(),
+                work[0].next[0].as_ptr(),
+            ];
+            ptrs.sort();
+            ptrs
+        };
+        let warm = buffers();
+        // The old slope halves the error in one step. Only a fresh one solves it.
+        solve(0.5);
+        assert_eq!(buffers(), warm);
+    }
 
     #[test]
     fn restricted_full_jacobians_reuse_local_positions() {

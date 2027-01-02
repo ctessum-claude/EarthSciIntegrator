@@ -1356,14 +1356,13 @@ impl<T: Scalar> DenseLu<T> {
     /// Makes this an empty factorization for `n × n` matrices, in the memory
     /// it has when that is enough.
     pub fn reset(&mut self, n: usize) {
-        self.n = n;
-        self.lu.clear();
-        self.lu.resize(n * n, T::zero());
-        self.rs.clear();
-        self.rs.resize(n, T::from_f64(1.0));
+        if self.n != n {
+            self.n = n;
+            self.lu.resize(n * n, T::zero());
+            self.rs.resize(n, T::from_f64(1.0));
+            self.piv.resize(n, 0);
+        }
         self.original.clear();
-        self.piv.clear();
-        self.piv.extend(0..n);
         self.ok = false;
     }
 
@@ -2970,6 +2969,22 @@ impl<T: Scalar> LinearSolver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_reset_leaves_initialization_to_factor() {
+        let mut lu = DenseLu::new(2);
+        assert!(lu.factor(&[0.0, 2.0, 1.0, 0.0]));
+        let before = lu.clone();
+        lu.reset(2);
+        assert!(!lu.ok);
+        assert_eq!(lu.lu, before.lu);
+        assert_eq!(lu.rs, before.rs);
+        assert_eq!(lu.piv, before.piv);
+        assert!(lu.factor(&[1.0, 0.0, 0.0, 2.0]));
+        let mut b = [3.0, 4.0];
+        lu.solve(&mut b);
+        assert_eq!(b, [3.0, 2.0]);
+    }
 
     /// The Jacobian (6 × 6) of one level of EqWeFiC's ASTEM leaf with the
     /// mass-transfer coefficient frozen (D189), at the first linearized
