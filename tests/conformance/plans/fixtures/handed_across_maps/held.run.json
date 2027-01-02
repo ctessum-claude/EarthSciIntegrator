@@ -1,0 +1,23 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "The maps push and blend read the observed shade, whose state push does not write, so its value holds after push: no span crosses push, and what blend and the leaf read of what push wrote has a handed document of its own.",
+  "operators": {
+    "decay": {"select": {"variables": ["Box.a", "Box.b"]}},
+    "push": {"map": {"Box.a": "Box.pushed"}},
+    "blend": {"map": {"Box.b": "Box.blended"}}
+  },
+  "step": {"dt": 1},
+  "schedule": {
+    "subcycle": {
+      "sequence": [
+        {"map": "push"},
+        {"map": "blend"},
+        {"leaf": "decay", "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}}
+      ]
+    },
+    "group": ["cell"],
+    "limits": [{"name": "share", "expr": {"op": "/", "args": [0.1, "Box.rate"]}}],
+    "resolution": "none"
+  }
+}

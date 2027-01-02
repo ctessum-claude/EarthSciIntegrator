@@ -370,6 +370,8 @@ fn frontier(p: &Parsed, ids: &BTreeSet<String>) -> BTreeSet<String> {
 /// writes.
 struct Position {
     docs: Vec<(String, bool)>,
+    /// Whether it is a `map` node, which a span may cross.
+    map: bool,
     writes: BTreeSet<String>,
 }
 
@@ -570,13 +572,46 @@ fn occurrences(schedule: &Value, step: &Value) -> BTreeMap<String, Vec<Occurrenc
 }
 
 /// One span (§6.14): the sequence's id, the child at whose entry it is
-/// evaluated, the last child that reads it, and the consumer documents.
+/// evaluated, the last child that reads it, the maps it crosses, and the
+/// consumer documents, each with the last child that evaluates it.
 struct Span {
     seq: String,
     from: usize,
     to: usize,
+    crossed: BTreeSet<usize>,
     id: String,
-    docs: BTreeSet<String>,
+    docs: BTreeMap<String, usize>,
+}
+
+impl Span {
+    /// The maps it crosses before the last child with a document of it.
+    fn crossed(&self) -> impl Iterator<Item = usize> + '_ {
+        let last = self.docs.values().max().copied().unwrap_or(0);
+        self.crossed.range(..last).copied()
+    }
+}
+
+/// The spans, by the child at whose entry their handed document is evaluated
+/// first: those that open there, and those that open after a map that one of
+/// them crosses, since the document is evaluated again there anyway.
+fn grouped(spans: Vec<Span>) -> BTreeMap<(String, usize), Vec<Span>> {
+    let mut opening: BTreeMap<(String, usize), Vec<Span>> = BTreeMap::new();
+    for sp in spans {
+        let at = (sp.seq.clone(), sp.from);
+        opening.entry(at).or_default().push(sp);
+    }
+    let mut out = BTreeMap::new();
+    while let Some((key, mut group)) = opening.pop_first() {
+        let after = |m: usize| (key.0.clone(), m + 1);
+        while let Some(m) = {
+            let mut crossed = group.iter().flat_map(Span::crossed);
+            crossed.find(|&m| opening.contains_key(&after(m)))
+        } {
+            group.extend(opening.remove(&after(m)).into_iter().flatten());
+        }
+        out.insert(key, group);
+    }
+    out
 }
 
 /// A sequence of the resolved schedule with its positions.
@@ -632,6 +667,7 @@ fn sequences(
                 .iter()
                 .map(|c| Position {
                     docs: node_docs(c, false),
+                    map: c.get("map").is_some(),
                     writes: node_writes(info, c, writes_of),
                 })
                 .collect();
@@ -736,11 +772,10 @@ pub fn apply(
         Ok(true)
     }
     let mut parsed: BTreeMap<String, Parsed> = BTreeMap::new();
-    // The spans of every identity in every sequence.
-    let mut spans: Vec<Span> = Vec::new();
+    // Per sequence and position: the consumer documents, with the limits
+    // evaluated at its entry first.
+    let mut placed: Vec<Vec<Vec<(String, bool)>>> = Vec::new();
     for s in &seqs {
-        // Per position: the consumer documents, with the limits evaluated
-        // at its entry first.
         let mut at: Vec<Vec<(String, bool)>> = Vec::new();
         for (k, p) in s.positions.iter().enumerate() {
             let mut v: Vec<(String, bool)> = s
@@ -759,8 +794,53 @@ pub fn apply(
             }
             at.push(kept);
         }
+        placed.push(at);
+    }
+    let occ = occurrences(schedule, step);
+    // The maps no span crosses: one joins when a group that crosses it has an
+    // observed not needed anew after it, and the spans are then found again.
+    let mut closed: BTreeSet<(String, usize)> = BTreeSet::new();
+    let Formed {
+        entries,
+        documents,
+        reads,
+    } = loop {
+        let spans = spans(&seqs, &placed, &parsed, &occ, &closed);
+        match formed(info, changeable, tspan, &seqs, &parsed, spans)? {
+            Ok(formed) => break formed,
+            Err(map) => closed.insert(map),
+        };
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    for (d, r) in &reads {
+        let names: BTreeSet<String> = r.keys().cloned().collect();
+        let p = parsed.remove(d).expect("a parsed document");
+        let mut doc = p.doc;
+        rewrite(info, &mut doc, &names)?;
+        *docs[index[d]].bytes = crate::derived::to_bytes(&doc);
+    }
+    Ok(Some(Outcome { entries, documents }))
+}
+
+/// The spans of every identity in every sequence, `placed` being the consumer
+/// documents by sequence and position. None crosses a map of `closed`.
+fn spans(
+    seqs: &[Sequence],
+    placed: &[Vec<Vec<(String, bool)>>],
+    parsed: &BTreeMap<String, Parsed>,
+    occ: &BTreeMap<String, Vec<Occurrence>>,
+    closed: &BTreeSet<(String, usize)>,
+) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    for (s, at) in seqs.iter().zip(placed) {
+        // A span of a grouped subcycle crosses the maps that would close it.
+        let crosses = |k: usize| {
+            s.group_writes.is_some() && s.positions[k].map && !closed.contains(&(s.id.clone(), k))
+        };
         let mut ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for docs_at in &at {
+        for docs_at in at {
             for (d, _) in docs_at {
                 for x in parsed[d].observeds.values().filter(|x| x.handable) {
                     ids.entry(x.id.clone())
@@ -778,8 +858,11 @@ pub fn apply(
             let mut open: Option<Span> = None;
             for (k, docs_at) in at.iter().enumerate() {
                 if s.boundaries.contains(&k) {
-                    if let Some(sp) = open.take() {
-                        spans.push(sp);
+                    match &mut open {
+                        Some(sp) if k > 0 && crosses(k - 1) => {
+                            sp.crossed.insert(k - 1);
+                        }
+                        _ => spans.extend(open.take()),
                     }
                 }
                 let writes = &s.positions[k].writes;
@@ -794,30 +877,31 @@ pub fn apply(
                             seq: s.id.clone(),
                             from: k,
                             to: k,
+                            crossed: BTreeSet::new(),
                             id: id.clone(),
-                            docs: BTreeSet::new(),
+                            docs: BTreeMap::new(),
                         });
                         sp.to = k;
-                        sp.docs.insert(d.clone());
+                        sp.docs.insert(d.clone(), k);
                     }
                 }
                 if overlaps {
-                    if let Some(sp) = open.take() {
-                        spans.push(sp);
+                    match &mut open {
+                        Some(sp) if crosses(k) => {
+                            sp.crossed.insert(k);
+                        }
+                        _ => spans.extend(open.take()),
                     }
                 }
             }
-            if let Some(sp) = open.take() {
-                spans.push(sp);
-            }
+            spans.extend(open);
         }
     }
     // A document reads a span's values only when every place the schedule
     // evaluates it is a child of the span (a map named by several nodes, an
     // operator advanced by several leaves).
-    let occ = occurrences(schedule, step);
     for sp in &mut spans {
-        sp.docs.retain(|d| {
+        sp.docs.retain(|d, _| {
             occ.get(d).is_some_and(|v| {
                 v.iter().all(
                     |o| matches!(o, Some((s, k)) if *s == sp.seq && sp.from <= *k && *k <= sp.to),
@@ -826,34 +910,44 @@ pub fn apply(
         });
     }
     spans.retain(|s| s.docs.len() >= 2);
-    if spans.is_empty() {
-        return Ok(None);
-    }
-    // Group by (sequence, from); find the frontiers and drop what fewer
-    // than two documents take, until nothing changes; then check each
-    // against the handed document.
-    let mut groups: BTreeMap<(String, usize), Vec<Span>> = BTreeMap::new();
-    for sp in spans {
-        groups
-            .entry((sp.seq.clone(), sp.from))
-            .or_default()
-            .push(sp);
-    }
+    spans
+}
+
+/// What the groups of a plan give: its `handed` entries, the handed
+/// documents, and per document the handed names it reads, as (its name, the
+/// group, the entry's name).
+struct Formed {
+    entries: Vec<Value>,
+    documents: Vec<(String, Vec<u8>)>,
+    reads: BTreeMap<String, BTreeMap<String, HandedRead>>,
+}
+
+/// Groups the spans; finds the frontiers and drops what fewer than two
+/// documents take, until nothing changes; then checks each against the
+/// handed document. The inner `Err` is a map (its sequence and position) that
+/// a group crosses with an observed not needed anew after it.
+fn formed(
+    info: &ModelInfo,
+    changeable: &BTreeSet<String>,
+    tspan: (f64, f64),
+    seqs: &[Sequence],
+    parsed: &BTreeMap<String, Parsed>,
+    spans: Vec<Span>,
+) -> Result<Result<Formed, (String, usize)>, String> {
+    let mut groups = grouped(spans);
     let order: Vec<String> = seqs.iter().map(|s| s.id.clone()).collect();
     let mut keys: Vec<(String, usize)> = groups.keys().cloned().collect();
     keys.sort_by_key(|(s, k)| (order.iter().position(|x| x == s), *k));
-    // Per document: the handed names it reads, as (its name, the group,
-    // the entry's name).
     let mut reads: BTreeMap<String, BTreeMap<String, HandedRead>> = BTreeMap::new();
     let mut entries = Vec::new();
     let mut documents = Vec::new();
-    for key in keys {
+    for mut key in keys {
         let mut group = groups.remove(&key).expect("a key of groups");
-        let (doc_path, names, frontiers) = loop {
+        let (handed, names, frontiers) = loop {
             // The identities each document takes from this group.
             let mut by_doc: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for sp in &group {
-                for d in &sp.docs {
+                for d in sp.docs.keys() {
                     by_doc.entry(d.clone()).or_default().insert(sp.id.clone());
                 }
             }
@@ -896,9 +990,11 @@ pub fn apply(
             if group.len() != before {
                 continue;
             }
-            if group.is_empty() {
-                break (String::new(), BTreeMap::new(), frontiers);
-            }
+            // Where the first of the spans left opens.
+            let Some(from) = group.iter().map(|sp| sp.from).min() else {
+                break (None, BTreeMap::new(), frontiers);
+            };
+            key.1 = from;
             // Each identity's name in the handed document: the least of the
             // names the documents take it under.
             let mut names: BTreeMap<String, String> = BTreeMap::new();
@@ -946,24 +1042,56 @@ pub fn apply(
                 }
                 if !local {
                     group.clear();
-                    break (String::new(), BTreeMap::new(), frontiers);
+                    break (None, BTreeMap::new(), frontiers);
                 }
             }
-            let path = format!("derived/{}.{}.handed.esm", key.0, key.1);
             let by_name: BTreeMap<String, String> = names
                 .iter()
                 .map(|(id, n)| (n.clone(), id.clone()))
                 .collect();
-            documents.push((path.clone(), crate::derived::to_bytes(&hp.doc)));
-            break (path, by_name, frontiers);
+            break (Some(hp), by_name, frontiers);
         };
-        if group.is_empty() {
+        let Some(handed) = handed else {
             continue;
-        }
+        };
         let ids: BTreeMap<String, String> = names
             .iter()
             .map(|(n, id)| (id.clone(), n.clone()))
             .collect();
+        // The last child with a document that takes the span's value.
+        let last = |sp: &Span| {
+            let takes = |d: &String| {
+                let of = |o: &String| parsed[d].observeds[o].id == sp.id;
+                frontiers[d].iter().any(of)
+            };
+            let taken = sp.docs.iter().filter(|(d, _)| takes(d));
+            taken.map(|(_, k)| *k).max().unwrap_or(0)
+        };
+        // The document is evaluated again after each map before a document
+        // that takes a value the map may have changed, or that opens its span
+        // after it.
+        let mut again = BTreeSet::new();
+        for sp in &group {
+            let opens = (sp.from > key.1).then(|| sp.from - 1);
+            let after = sp.crossed.iter().copied().chain(opens);
+            again.extend(after.filter(|m| *m < last(sp)));
+        }
+        // Every observed has to be needed anew after each of these maps: its
+        // span crosses the map or opens later and a later document takes it,
+        // or the definitions of one that is needed anew read it.
+        for &m in &again {
+            let mut needed = BTreeSet::new();
+            let anew = |sp: &&Span| last(sp) > m && (sp.crossed.contains(&m) || sp.from > m);
+            for sp in group.iter().filter(anew) {
+                needed.extend(read_ids(&handed, &ids[&sp.id]));
+                needed.insert(sp.id.clone());
+            }
+            if ids.keys().any(|id| !needed.contains(id)) {
+                return Ok(Err((key.0, m)));
+            }
+        }
+        let doc_path = format!("derived/{}.{}.handed.esm", key.0, key.1);
+        documents.push((doc_path.clone(), crate::derived::to_bytes(&handed.doc)));
         let mut readers = Map::new();
         for (d, f) in &frontiers {
             let mut r = Map::new();
@@ -982,26 +1110,24 @@ pub fn apply(
             }
         }
         let to = group.iter().map(|s| s.to).max().unwrap_or(key.1);
-        entries.push(json!({
+        let mut entry = json!({
             "node": key.0,
             "from": key.1,
             "to": to,
             "document": doc_path,
             "observeds": names.keys().collect::<Vec<_>>(),
             "readers": readers,
-        }));
+        });
+        if !again.is_empty() {
+            entry["again"] = json!(again);
+        }
+        entries.push(entry);
     }
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    for (d, r) in &reads {
-        let names: BTreeSet<String> = r.keys().cloned().collect();
-        let p = parsed.remove(d).expect("a parsed document");
-        let mut doc = p.doc;
-        rewrite(info, &mut doc, &names)?;
-        *docs[index[d]].bytes = crate::derived::to_bytes(&doc);
-    }
-    Ok(Some(Outcome { entries, documents }))
+    Ok(Ok(Formed {
+        entries,
+        documents,
+        reads,
+    }))
 }
 
 /// The handed document of sequence `seq`'s span from child `from`

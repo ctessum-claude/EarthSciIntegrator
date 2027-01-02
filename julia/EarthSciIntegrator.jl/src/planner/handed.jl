@@ -372,13 +372,43 @@ mutable struct _HandedSpan
     seq::String
     from::Int
     to::Int
+    # The maps it crosses, and per document the last child that evaluates it.
+    crossed::Set{Int}
     id::String
-    docs::Set{String}
+    docs::Dict{String, Int}
+end
+
+"""The maps a span crosses before the last child with a document of it."""
+_handed_crossed(sp) = sort!([m for m in sp.crossed if m < maximum(values(sp.docs); init = 0)])
+
+"""
+The spans, by the child at whose entry their handed document is evaluated
+first: those that open there, and those that open after a map that one of them
+crosses, since the document is evaluated again there anyway.
+"""
+function _handed_groups(spans)
+    opening = Dict{Tuple{String, Int}, Vector{_HandedSpan}}()
+    for sp in spans
+        push!(get!(opening, (sp.seq, sp.from), _HandedSpan[]), sp)
+    end
+    out = Dict{Tuple{String, Int}, Vector{_HandedSpan}}()
+    for key in sort!(collect(keys(opening)))
+        haskey(opening, key) || continue
+        group = pop!(opening, key)
+        # The list grows as spans join, and those that join are looked at too.
+        for sp in group, m in _handed_crossed(sp)
+            append!(group, pop!(opening, (key[1], m + 1), _HandedSpan[]))
+        end
+        out[key] = group
+    end
+    return out
 end
 
 struct _HandedSequence
     id::String
     docs::Vector{Vector{Tuple{String, Bool}}}
+    # Whether each child is a `map` node, which a span may cross.
+    maps::Vector{Bool}
     writes::Vector{Set{String}}
     limits::Dict{Int, Vector{String}}
     group_writes::Union{Nothing, Set{String}}
@@ -412,6 +442,7 @@ function _handed_sequences(m::PlanModel, schedule, step_after, writes_of)
             push!(
                 out, _HandedSequence(
                     String(get(node, "id", "")), [_handed_node_docs(c, false) for c in children],
+                    [haskey(c, "map") for c in children],
                     [_handed_node_writes(m, c, writes_of) for c in children], limits, group, sets,
                     _handed_boundary(after, children)
                 )
@@ -502,6 +533,183 @@ function handed_rewrite!(m::PlanModel, doc, names::Set{String})
 end
 
 """
+The spans of every identity in every sequence, `placed` being the consumer
+documents by sequence and child. None crosses a map of `closed` (its sequence
+and position).
+"""
+function _handed_spans(seqs, placed, parsed, occ, closed)
+    spans = _HandedSpan[]
+    for (s, at) in zip(seqs, placed)
+        ids = Dict{String, Set{String}}()
+        for docs_at in at, (d, _) in docs_at, x in values(parsed[d].observeds)
+            x.handable && union!(get!(ids, x.id, Set{String}()), x.states)
+        end
+        for id in sort!(collect(keys(ids)))
+            reads = ids[id]
+            s.group_writes !== nothing && isdisjoint(reads, s.group_writes) && continue
+            open = nothing
+            # A span of a grouped subcycle crosses the maps that would close it.
+            crosses(k) = s.group_writes !== nothing && s.maps[k] && !((s.id, k - 1) in closed)
+            for (k, docs_at) in enumerate(at)
+                if s.boundary == k - 1 && open !== nothing
+                    if k > 1 && crosses(k - 1)
+                        push!(open.crossed, k - 2)
+                    else
+                        push!(spans, open)
+                        open = nothing
+                    end
+                end
+                overlaps = !isdisjoint(reads, s.writes[k])
+                for (d, start) in docs_at
+                    reads_it = any(x -> x.handable && x.id == id, values(parsed[d].observeds))
+                    if reads_it && (start || !overlaps)
+                        open === nothing && (open = _HandedSpan(s.id, k - 1, k - 1, Set{Int}(), id, Dict{String, Int}()))
+                        open.to = k - 1
+                        open.docs[d] = k - 1
+                    end
+                end
+                if overlaps && open !== nothing
+                    if crosses(k)
+                        push!(open.crossed, k - 1)
+                    else
+                        push!(spans, open)
+                        open = nothing
+                    end
+                end
+            end
+            open === nothing || push!(spans, open)
+        end
+    end
+    # A document reads a span's values only when every place the schedule
+    # evaluates it is a child of the span (a map named by several nodes, an
+    # operator advanced by several leaves).
+    for sp in spans
+        filter!(sp.docs) do (d, _)
+            all(o -> o !== nothing && o[1] == sp.seq && sp.from <= o[2] <= sp.to, get(occ, d, Any[nothing]))
+        end
+    end
+    return filter!(sp -> length(sp.docs) >= 2, spans)
+end
+
+"""
+Groups the spans; finds the frontiers and drops what fewer than two documents
+take, until nothing changes; then checks each against the handed document. Gives
+the plan's `handed` entries, the handed documents and the names each document
+reads, or a map (its sequence and position) that a group crosses with an observed
+not needed anew after it.
+"""
+function _handed_form(m::PlanModel, ctx, changeable, seqs, parsed, spans)
+    order = [s.id for s in seqs]
+    groups = _handed_groups(spans)
+    keys_sorted = sort!(collect(keys(groups)); by = k -> (findfirst(==(k[1]), order), k[2]))
+    reads_of = Dict{String, Set{String}}()
+    entries = Any[]
+    documents = Pair{String, DerivedDocument}[]
+    for key in keys_sorted
+        group = groups[key]
+        local names, frontiers, hd, hp
+        while true
+            by_doc = Dict{String, Set{String}}()
+            for sp in group, d in keys(sp.docs)
+                push!(get!(by_doc, d, Set{String}()), sp.id)
+            end
+            frontiers = Dict{String, Set{String}}(d => _handed_frontier(parsed[d], ids) for (d, ids) in by_doc)
+            taken = Dict{String, Set{String}}()
+            for (d, f) in frontiers, o in f
+                push!(get!(taken, parsed[d].observeds[o].id, Set{String}()), d)
+            end
+            # An identity two documents take is kept, and so is one that a
+            # document takes when a kept identity reads it: the handed
+            # document evaluates it anyway.
+            core = Set(id for (id, ds) in taken if length(ds) >= 2)
+            under = Set{String}()
+            for (d, f) in frontiers, o in f
+                parsed[d].observeds[o].id in core && union!(under, _handed_read_ids(parsed[d], o))
+            end
+            n0 = length(group)
+            filter!(group) do sp
+                ds = get(taken, sp.id, Set{String}())
+                length(ds) >= 2 || (!isempty(ds) && sp.id in under)
+            end
+            length(group) != n0 && continue
+            isempty(group) && break
+            # Where the first of the spans left opens.
+            key = (key[1], minimum(sp.from for sp in group))
+            idname = Dict{String, String}()
+            for (d, f) in frontiers, o in f
+                id = parsed[d].observeds[o].id
+                (!haskey(idname, id) || o < idname[id]) && (idname[id] = o)
+            end
+            list = sort!(unique(collect(values(idname))))
+            hd = handed_document(m, key[1], key[2], list)
+            hp = _handed_parse(m, changeable, hd.doc)
+            n0 = length(group)
+            filter!(sp -> (x = get(hp.observeds, idname[sp.id], nothing); x !== nothing && x.id == sp.id), group)
+            length(group) != n0 && continue
+            sets = seqs[findfirst(==(key[1]), order)].group_sets
+            if !isempty(sets)
+                local_to_group = supports_cells(hd, ctx.time, sets) && all(frontiers) do (d, f)
+                    isempty(f) && return true
+                    reader = deepcopy(parsed[d].doc)
+                    handed_rewrite!(m, reader, union(f, get(reads_of, d, Set{String}())))
+                    supports_cells(DerivedDocument(reader), ctx.time, sets)
+                end
+                if !local_to_group
+                    empty!(group)
+                    break
+                end
+            end
+            names = Dict{String, String}(id => n for (id, n) in idname if any(sp -> sp.id == id, group))
+            break
+        end
+        isempty(group) && continue
+        # The last child with a document that takes the span's value.
+        function last_taken(sp)
+            takes(d) = any(o -> parsed[d].observeds[o].id == sp.id, frontiers[d])
+            return maximum((k for (d, k) in sp.docs if takes(d)); init = 0)
+        end
+        # The document is evaluated again after each map before a document that
+        # takes a value the map may have changed, or that opens its span after it.
+        again = Set{Int}()
+        for sp in group
+            after = sp.from > key[2] ? union(sp.crossed, (sp.from - 1,)) : sp.crossed
+            union!(again, Iterators.filter(<(last_taken(sp)), after))
+        end
+        # Every observed has to be needed anew after each of these maps: its span
+        # crosses the map or opens later and a later document takes it, or the
+        # definitions of one that is needed anew read it.
+        for c in sort!(collect(again))
+            needed = Set{String}()
+            for sp in group
+                last_taken(sp) > c && (c in sp.crossed || sp.from > c) || continue
+                push!(union!(needed, _handed_read_ids(hp, names[sp.id])), sp.id)
+            end
+            issubset(keys(names), needed) || return (key[1], c)
+        end
+        docpath = "derived/$(key[1]).$(key[2]).handed.esm"
+        push!(documents, docpath => hd)
+        readers = Dict{String, Any}()
+        for (d, f) in frontiers
+            r = Dict{String, Any}()
+            for o in f
+                id = parsed[d].observeds[o].id
+                haskey(names, id) || continue
+                r[o] = names[id]
+                push!(get!(reads_of, d, Set{String}()), o)
+            end
+            isempty(r) || (readers[d] = r)
+        end
+        entry = Dict{String, Any}(
+            "node" => key[1], "from" => key[2], "to" => maximum(sp.to for sp in group),
+            "document" => docpath, "observeds" => sort!(unique(collect(values(names)))), "readers" => readers
+        )
+        isempty(again) || (entry["again"] = sort!(collect(again)))
+        push!(entries, entry)
+    end
+    return (; entries, documents, reads_of)
+end
+
+"""
     hand_on_observeds!(b, ctx, derived, schedule, step)
 
 §6.14 (D262): rewrites the documents that read an observed another document
@@ -541,141 +749,32 @@ function hand_on_observeds!(b::DiffBackend, ctx, derived::AbstractDict, schedule
         parsed[path] = _handed_parse(m, changeable, JSON.parse(access[path][1]().bytes))
         return true
     end
-    spans = _HandedSpan[]
-    for s in seqs
-        at = Vector{Tuple{String, Bool}}[]
-        for k in eachindex(s.docs)
+    # Per sequence and child: the consumer documents, with the limits evaluated
+    # at its entry first.
+    placed = map(seqs) do s
+        map(eachindex(s.docs)) do k
             v = Tuple{String, Bool}[(d, true) for d in get(s.limits, k - 1, String[])]
             append!(v, s.docs[k])
-            push!(at, filter(x -> parse_doc(x[1]), v))
-        end
-        ids = Dict{String, Set{String}}()
-        for docs_at in at, (d, _) in docs_at, x in values(parsed[d].observeds)
-            x.handable && union!(get!(ids, x.id, Set{String}()), x.states)
-        end
-        for id in sort!(collect(keys(ids)))
-            reads = ids[id]
-            s.group_writes !== nothing && isdisjoint(reads, s.group_writes) && continue
-            open = nothing
-            for (k, docs_at) in enumerate(at)
-                if s.boundary == k - 1 && open !== nothing
-                    push!(spans, open)
-                    open = nothing
-                end
-                overlaps = !isdisjoint(reads, s.writes[k])
-                for (d, start) in docs_at
-                    reads_it = any(x -> x.handable && x.id == id, values(parsed[d].observeds))
-                    if reads_it && (start || !overlaps)
-                        open === nothing && (open = _HandedSpan(s.id, k - 1, k - 1, id, Set{String}()))
-                        open.to = k - 1
-                        push!(open.docs, d)
-                    end
-                end
-                if overlaps && open !== nothing
-                    push!(spans, open)
-                    open = nothing
-                end
-            end
-            open === nothing || push!(spans, open)
+            filter(x -> parse_doc(x[1]), v)
         end
     end
-    # A document reads a span's values only when every place the schedule
-    # evaluates it is a child of the span (a map named by several nodes, an
-    # operator advanced by several leaves).
     occ = _handed_occurrences(schedule, step)
-    for sp in spans
-        filter!(sp.docs) do d
-            all(o -> o !== nothing && o[1] == sp.seq && sp.from <= o[2] <= sp.to, get(occ, d, Any[nothing]))
-        end
+    # The maps no span crosses: one joins when a group that crosses it has an
+    # observed not needed anew after it, and the spans are then found again.
+    closed = Set{Tuple{String, Int}}()
+    formed = nothing
+    while true
+        spans = _handed_spans(seqs, placed, parsed, occ, closed)
+        formed = _handed_form(m, ctx, changeable, seqs, parsed, spans)
+        formed isa NamedTuple && break
+        push!(closed, formed)
     end
-    filter!(sp -> length(sp.docs) >= 2, spans)
-    isempty(spans) && return nothing
-    order = [s.id for s in seqs]
-    groups = Dict{Tuple{String, Int}, Vector{_HandedSpan}}()
-    for sp in spans
-        push!(get!(groups, (sp.seq, sp.from), _HandedSpan[]), sp)
-    end
-    keys_sorted = sort!(collect(keys(groups)); by = k -> (findfirst(==(k[1]), order), k[2]))
-    reads_of = Dict{String, Set{String}}()
-    entries = Any[]
-    for key in keys_sorted
-        group = groups[key]
-        local names, frontiers, docpath
-        while true
-            by_doc = Dict{String, Set{String}}()
-            for sp in group, d in sp.docs
-                push!(get!(by_doc, d, Set{String}()), sp.id)
-            end
-            frontiers = Dict{String, Set{String}}(d => _handed_frontier(parsed[d], ids) for (d, ids) in by_doc)
-            taken = Dict{String, Set{String}}()
-            for (d, f) in frontiers, o in f
-                push!(get!(taken, parsed[d].observeds[o].id, Set{String}()), d)
-            end
-            # An identity two documents take is kept, and so is one that a
-            # document takes when a kept identity reads it: the handed
-            # document evaluates it anyway.
-            core = Set(id for (id, ds) in taken if length(ds) >= 2)
-            under = Set{String}()
-            for (d, f) in frontiers, o in f
-                parsed[d].observeds[o].id in core && union!(under, _handed_read_ids(parsed[d], o))
-            end
-            n0 = length(group)
-            filter!(group) do sp
-                ds = get(taken, sp.id, Set{String}())
-                length(ds) >= 2 || (!isempty(ds) && sp.id in under)
-            end
-            length(group) != n0 && continue
-            isempty(group) && break
-            idname = Dict{String, String}()
-            for (d, f) in frontiers, o in f
-                id = parsed[d].observeds[o].id
-                (!haskey(idname, id) || o < idname[id]) && (idname[id] = o)
-            end
-            list = sort!(unique(collect(values(idname))))
-            hd = handed_document(m, key[1], key[2], list)
-            hp = _handed_parse(m, changeable, hd.doc)
-            n0 = length(group)
-            filter!(sp -> (x = get(hp.observeds, idname[sp.id], nothing); x !== nothing && x.id == sp.id), group)
-            length(group) != n0 && continue
-            sets = seqs[findfirst(==(key[1]), order)].group_sets
-            if !isempty(sets)
-                local_to_group = supports_cells(hd, ctx.time, sets) && all(frontiers) do (d, f)
-                    isempty(f) && return true
-                    reader = deepcopy(parsed[d].doc)
-                    handed_rewrite!(m, reader, union(f, get(reads_of, d, Set{String}())))
-                    supports_cells(DerivedDocument(reader), ctx.time, sets)
-                end
-                if !local_to_group
-                    empty!(group)
-                    break
-                end
-            end
-            docpath = "derived/$(key[1]).$(key[2]).handed.esm"
-            b.observed_docs[docpath] = hd
-            derived[docpath] = Dict{String, Any}("kind" => HANDED_KIND, "sha256" => bytes2hex(sha256(Vector{UInt8}(hd.bytes))))
-            names = Dict{String, String}(id => n for (id, n) in idname if any(sp -> sp.id == id, group))
-            break
-        end
-        isempty(group) && continue
-        readers = Dict{String, Any}()
-        for (d, f) in frontiers
-            r = Dict{String, Any}()
-            for o in f
-                id = parsed[d].observeds[o].id
-                haskey(names, id) || continue
-                r[o] = names[id]
-                push!(get!(reads_of, d, Set{String}()), o)
-            end
-            isempty(r) || (readers[d] = r)
-        end
-        push!(
-            entries, Dict{String, Any}(
-                "node" => key[1], "from" => key[2], "to" => maximum(sp.to for sp in group),
-                "document" => docpath, "observeds" => sort!(unique(collect(values(names)))), "readers" => readers
-            )
-        )
-    end
+    (; entries, documents, reads_of) = formed
     isempty(entries) && return nothing
+    for (path, hd) in documents
+        b.observed_docs[path] = hd
+        derived[path] = Dict{String, Any}("kind" => HANDED_KIND, "sha256" => bytes2hex(sha256(Vector{UInt8}(hd.bytes))))
+    end
     for (d, names) in reads_of
         doc = parsed[d].doc
         handed_rewrite!(m, doc, names)

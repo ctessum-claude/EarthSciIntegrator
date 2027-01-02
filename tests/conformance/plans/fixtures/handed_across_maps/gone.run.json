@@ -1,0 +1,26 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "As crossed, with the map mark before seed. It and seed read the observed seeded, which nothing reads after seed: no span crosses seed, and each side of it has a handed document of its own.",
+  "operators": {
+    "decay": {"select": {"variables": ["Box.a", "Box.b"]}},
+    "seed": {"map": {"Box.a": "Box.seeded"}},
+    "mark": {"map": {"Box.b": "Box.ahead"}},
+    "note": {"map": {"Box.b": "Box.rate"}}
+  },
+  "step": {"dt": 1},
+  "schedule": {
+    "subcycle": {
+      "sequence": [
+        {"id": "marking", "map": "mark"},
+        {"id": "seeding", "map": "seed"},
+        {"id": "noting", "map": "note"},
+        {"leaf": "decay", "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}}
+      ]
+    },
+    "group": ["cell"],
+    "limits": [{"name": "share", "expr": {"op": "/", "args": [0.1, "Box.rate"]}}],
+    "after": "seeding",
+    "resolution": "none"
+  }
+}

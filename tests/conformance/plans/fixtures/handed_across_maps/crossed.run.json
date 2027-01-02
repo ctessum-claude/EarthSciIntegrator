@@ -1,0 +1,24 @@
+{
+  "esm_integrator": "0.1.0",
+  "model": "model.esm",
+  "description": "A subcycle whose cells each take their own substeps (group). The leading map seed writes the state that the observeds it reads, and those after it, read: one handed document serves the map and the limit, map and leaf after it, and is evaluated again after the map.",
+  "operators": {
+    "decay": {"select": {"variables": ["Box.a", "Box.b"]}},
+    "seed": {"map": {"Box.a": "Box.seeded"}},
+    "note": {"map": {"Box.b": "Box.rate"}}
+  },
+  "step": {"dt": 1},
+  "schedule": {
+    "subcycle": {
+      "sequence": [
+        {"id": "seeding", "map": "seed"},
+        {"id": "noting", "map": "note"},
+        {"leaf": "decay", "alg": "ForwardEuler", "dt": "step", "control": {"dt_scope": "global"}}
+      ]
+    },
+    "group": ["cell"],
+    "limits": [{"name": "share", "expr": {"op": "/", "args": [0.1, "Box.rate"]}}],
+    "after": "seeding",
+    "resolution": "none"
+  }
+}
