@@ -663,6 +663,14 @@ fn program_dofs(prog: &RhsProgram, skip: impl Fn(&str) -> bool) -> Dofs {
     )
 }
 
+/// The states of a layout by their first DOF.
+fn names_by_dof(lv: &Dofs) -> BTreeMap<usize, String> {
+    lv.states
+        .iter()
+        .map(|(name, (start, _))| (*start, name.clone()))
+        .collect()
+}
+
 /// Where a document's parameter takes its value from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ParamSource {
@@ -778,10 +786,48 @@ pub mod field_work {
 #[derive(Default)]
 struct SharedBuffers(Mutex<Vec<ArrayBuffers>>);
 
+/// The buffers in use of one array. Steps bring new values all the time, so
+/// the memory is kept: the first of them makes room for what the columns open
+/// have before and after a change of their values, and it grows only when more
+/// are in use at once, however many a run has seen.
 #[derive(Default)]
 struct ArrayBuffers {
-    by_hash: HashMap<u64, Vec<std::sync::Weak<[f64]>>>,
+    by_hash: HashMap<u64, std::sync::Weak<[f64]>>,
+    /// The buffers in use whose hash `by_hash` has another one for.
+    others: Vec<std::sync::Weak<[f64]>>,
+    /// The most that `by_hash` holds, twice the buffers in use at most.
+    room: usize,
+    /// The size of `by_hash` at which those no longer in use are let go.
     sweep_at: usize,
+}
+
+impl ArrayBuffers {
+    fn add(&mut self, hash: u64, values: &Arc<[f64]>) {
+        let new = Arc::downgrade(values);
+        match self.by_hash.get_mut(&hash) {
+            Some(b) if b.strong_count() > 0 => {
+                self.others.retain(|b| b.strong_count() > 0);
+                self.others.push(new);
+            }
+            Some(b) => *b = new,
+            None => {
+                self.by_hash.insert(hash, new);
+            }
+        }
+        // Look at all of them only after enough new ones to pay for it.
+        if self.by_hash.len() < self.sweep_at {
+            return;
+        }
+        self.by_hash.retain(|_, b| b.strong_count() > 0);
+        let in_use = self.by_hash.len();
+        if in_use > self.room / 2 {
+            self.room = 4 * in_use.max(columns_open());
+            // A map at most half full clears the places of removed entries
+            // without new memory.
+            self.by_hash.reserve(2 * self.room - in_use);
+        }
+        self.sweep_at = 2 * in_use;
+    }
 }
 
 impl SharedBuffers {
@@ -793,30 +839,25 @@ impl SharedBuffers {
         for x in &*values {
             hash.write_u64(x.to_bits());
         }
+        let hash = hash.finish();
         let mut arrays = self.0.lock().expect("shared buffers");
         if arrays.len() <= k {
             arrays.resize_with(k + 1, ArrayBuffers::default);
         }
-        let ArrayBuffers { by_hash, sweep_at } = &mut arrays[k];
-        // Sweep dead keys only after enough insertions to pay for a scan.
-        if by_hash.len() >= *sweep_at {
-            by_hash.retain(|_, bucket| bucket.iter().any(|b| b.strong_count() > 0));
-            *sweep_at = 2 * by_hash.len().max(1);
-            by_hash.shrink_to(*sweep_at);
-        }
-        let used = by_hash.entry(hash.finish()).or_default();
-        used.retain(|b| b.strong_count() > 0);
-        let equal = |b: &Arc<[f64]>| {
-            b.len() == values.len()
-                && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
-        };
+        let array = &mut arrays[k];
         // One column open shares with none.
-        let several = columns_open() > 1;
-        let mut live = used.iter().filter_map(std::sync::Weak::upgrade);
-        if let Some(b) = several.then(|| live.find(equal)).flatten() {
-            return b;
+        if columns_open() > 1 {
+            let equal = |b: &Arc<[f64]>| {
+                b.len() == values.len()
+                    && (b.iter().zip(&*values)).all(|(x, y)| x.to_bits() == y.to_bits())
+            };
+            let known = array.by_hash.get(&hash).into_iter().chain(&array.others);
+            let mut in_use = known.filter_map(std::sync::Weak::upgrade);
+            if let Some(b) = in_use.find(equal) {
+                return b;
+            }
         }
-        used.push(Arc::downgrade(&values));
+        array.add(hash, &values);
         values
     }
 }
@@ -3554,12 +3595,13 @@ impl Document {
         // parameters are equal.
         let mut own: Vec<usize> = Vec::new();
         if let Some(of) = &lanes {
-            let bound = crate::lanes::round_own();
-            if !bound.is_empty() {
-                own.extend((self.p_index.iter().enumerate()).filter_map(|(k, s)| {
-                    matches!(s, ParamSource::P(i) if bound.contains(i)).then_some(k)
-                }));
-            }
+            crate::lanes::with_round_own(|bound| {
+                if !bound.is_empty() {
+                    own.extend((self.p_index.iter().enumerate()).filter_map(|(k, s)| {
+                        matches!(s, ParamSource::P(i) if bound.contains(i)).then_some(k)
+                    }));
+                }
+            });
             if !own.is_empty() {
                 match of.holding(&own) {
                     Some(holding) => lanes = Some(holding),
@@ -4820,6 +4862,33 @@ impl PlannedOperator {
                 )
             })
             .collect()
+    }
+
+    /// How the reverse product `kind` (`vjp` or a second-order product) reads
+    /// the model, when the plan gives it: for its lanes.
+    pub(crate) fn product_map(&self, kind: &str) -> Option<crate::lanes::ProductMap<'_>> {
+        if kind == "vjp" {
+            let v = self.vjp.as_ref()?;
+            return Some(crate::lanes::ProductMap {
+                doc: &v.doc,
+                names: &v.names,
+                src: &v.src,
+                mu: vec![&v.lam],
+                w: vec![],
+                time: false,
+                out: &v.out,
+            });
+        }
+        let h = self.hvp.get(kind)?;
+        Some(crate::lanes::ProductMap {
+            doc: &h.doc,
+            names: &h.names,
+            src: &h.src,
+            mu: h.mu.iter().map(Vec::as_slice).collect(),
+            w: h.w.iter().map(Vec::as_slice).collect(),
+            time: h.time,
+            out: &h.out,
+        })
     }
 
     /// Adds the second-order product `kind` (spec/plan.md §6.6, D130) at
@@ -9393,7 +9462,7 @@ impl PlannedFrozen {
             cell_elements: Mutex::new(Vec::new()),
             groups: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
-            columns: Default::default(),
+            columns: columns::ColumnLanes::new(files.builds.tally().host_reads_record()),
             whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
@@ -10611,7 +10680,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
             }
             return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
         }
-        match self.values_together(&points, t) {
+        match self.values_together(&points, columns.capacity, t) {
             Some(together) => {
                 for (k, found) in together.into_iter().enumerate() {
                     match found {
@@ -10922,6 +10991,8 @@ impl PlannedFrozen {
 /// esm-jacobian-spec §9.4) bound to its own canonical layout.
 pub(crate) struct PlannedHvp {
     doc: Document,
+    /// The product's states by their first DOF.
+    names: BTreeMap<usize, String>,
     n: usize,
     state_input: Mutex<Vec<f64>>,
     /// Each model DOF's DOF in the product's layout.
@@ -11202,6 +11273,7 @@ impl PlannedHvp {
         }
         Ok(PlannedHvp {
             doc,
+            names: names_by_dof(&lv),
             n: lv.n,
             state_input: Mutex::default(),
             src,
@@ -11311,6 +11383,8 @@ impl PlannedHvp {
 /// the outputs.
 struct PlannedProduct {
     doc: Document,
+    /// The product's states by their first DOF.
+    names: BTreeMap<usize, String>,
     n: usize,
     /// Each model DOF's DOF in the product's layout.
     src: Vec<usize>,
@@ -11444,6 +11518,7 @@ impl PlannedProduct {
         }
         Ok(PlannedProduct {
             doc,
+            names: names_by_dof(&lv),
             n: lv.n,
             src,
             lam,
@@ -12449,6 +12524,140 @@ mod tests {
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
+    #[test]
+    fn whole_columns_keep_the_host_width_after_a_held_refusal() {
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        use crate::profile;
+        use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
+        use earthsci_integrator_planner::kept::{KEPT_SOURCE, KEPT_STUB_URL};
+
+        // The kept value Z.k reads Z.p, which each column may set.
+        let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
+        let output = format!("{FROZEN_COMPONENT}.frozen_1");
+        let kept = json!({
+            "esm": "2.4.0", "metadata": {"name": "host-refusal"},
+            "models": {
+                "Z": {"equations": [], "variables": {"p": {"type": "parameter", "default": 1.0}}},
+                (FROZEN_COMPONENT): {
+                    "variables": {"frozen_1": {"type": "unknown", "default": 0.0}},
+                    "equations": [rate(&output, json!("Z.p"))]
+                }
+            }
+        });
+        let mut reader = kept.clone();
+        reader["data_sources"] =
+            json!({(KEPT_SOURCE): {"kind": "static", "source": {"url_template": KEPT_STUB_URL}}});
+        reader["models"]["Z"] = json!({
+            "variables": {
+                "x": {"type": "unknown", "default": 0.0},
+                "k": {"type": "parameter", "default": 0.0, "update": {
+                    "kind": "data", "source": KEPT_SOURCE, "from": {"file_variable": "Z.k"}
+                }}
+            },
+            "equations": [rate("Z.x", json!(0.0))]
+        });
+        reader["models"][FROZEN_COMPONENT]["equations"][0] =
+            rate(&output, json!({"op": "+", "args": ["Z.x", "Z.k"]}));
+        let source = BTreeMap::from([
+            ("kept.esm".into(), serde_json::to_vec(&kept).unwrap()),
+            (
+                "host-refusal.esm".into(),
+                serde_json::to_vec(&reader).unwrap(),
+            ),
+        ]);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
+            test_builds(),
+            BTreeSet::from(["Z.k".into()]),
+        );
+        let tspan = (0.0, 1.0);
+        let timeline = Arc::new(ForcingTimeline::empty(0.0));
+        let params = ["Z.p".to_string()];
+        let (_, prog) = files.build_program("kept.esm", tspan).unwrap();
+        let layout = program_dofs(&prog, |_| false);
+        let doc =
+            Document::new(prog, &layout, &params, &BTreeMap::new(), timeline.clone()).unwrap();
+        let kept = Kept::new(
+            doc,
+            vec!["Z.k".into()],
+            vec![],
+            &BTreeSet::from(params.clone()),
+            layout.n,
+            0.0,
+        )
+        .unwrap();
+        timeline.set_kept(Arc::new(kept));
+        let frozen = PlannedFrozen::load(
+            &files,
+            tspan,
+            "host",
+            &json!({"frozen": ["observed"]}),
+            &Dofs::from_shapes([("Z.x".into(), vec![])]),
+            &params,
+            &BTreeMap::new(),
+            &timeline,
+            &[],
+            "host-refusal.esm",
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        let _profile = profile::TEST_PROFILE.lock().unwrap();
+        let enabled = profile::enabled();
+        profile::set_enabled(true);
+        let _context = profile::enter(Some(profile::register_nodes(vec![])));
+        for of in [18, 17] {
+            let params: Vec<_> = (0..of).map(|i| [1.0 + (i % 2) as f64]).collect();
+            let mut values = vec![f64::NAN; of];
+            for (k, batch) in params.chunks(16).enumerate() {
+                let first = k * 16;
+                let columns = Columns {
+                    of,
+                    first,
+                    u: (first..first + batch.len())
+                        .map(|i| vec![i as f64].into())
+                        .collect(),
+                    p: batch.iter().map(|p| &p[..]).collect(),
+                    given_u: &[],
+                    given_p: &[],
+                    own_p: std::slice::from_ref(&(0..1)),
+                    arrays: false,
+                    capacity: 16,
+                };
+                crate::lanes::take_max_cells_together();
+                frozen
+                    .values_at(
+                        &columns,
+                        0.0,
+                        &mut [Taken {
+                            observed: 0,
+                            to: &mut values,
+                        }],
+                    )
+                    .map_err(|e| e.text)
+                    .unwrap();
+                assert_eq!(crate::lanes::take_max_cells_together(), 16);
+            }
+            for (i, p) in params.iter().enumerate() {
+                assert!(!ParamScope::has_binding_buffers(p));
+                assert_eq!(values[i], i as f64 + p[0]);
+            }
+        }
+        let report = profile::report();
+        profile::set_enabled(enabled);
+        let reads = files.builds.tally().summary().host_reads;
+        let reason = "a value kept between evaluations reads what the columns differ in";
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].columns, Err(reason.to_string()));
+        assert!(report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["document"] == reads[0].document && row["host_reason"] == reason));
+    }
+
     fn grouped_relax_fixture() -> (PlannedOperator, PlannedFrozen) {
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
@@ -12634,40 +12843,6 @@ mod tests {
             );
         }
 
-        // A whole-column fallback spans a full batch and a singleton tail.
-        use crate::algebraic::{Columns, FrozenEval, Taken};
-        let params = [[1.0]; 65];
-        let columns = Columns {
-            of: params.len(),
-            first: 0,
-            u: (0..params.len())
-                .map(|i| vec![i as f64; 4].into())
-                .collect(),
-            p: params.iter().map(|p| &p[..]).collect(),
-            given_u: &[],
-            given_p: &[],
-            own_p: &[],
-            arrays: false,
-            capacity: 1, // Decline the held program.
-        };
-        let mut values = vec![f64::NAN; 4 * columns.of];
-        let mut to = [Taken {
-            observed: 0,
-            to: &mut values,
-        }];
-        crate::lanes::take_max_cells_together();
-        frozen
-            .values_at(&columns, 0.0, &mut to)
-            .map_err(|e| e.text)
-            .unwrap();
-        assert_eq!(crate::lanes::take_max_cells_together(), 64);
-        for (i, p) in params.iter().enumerate() {
-            assert!(!ParamScope::has_binding_buffers(p));
-            for row in values.chunks_exact(columns.of) {
-                assert_eq!(row[i], i as f64);
-            }
-        }
-
         for dofs in [[0, 1], [2, 3]] {
             let group = PlannedRelaxCells::new(
                 &op,
@@ -12772,6 +12947,43 @@ mod tests {
             buffers.shared(0, Arc::from([-0.0]))[0].to_bits(),
             (-0.0f64).to_bits()
         );
+    }
+
+    #[test]
+    fn shared_buffers_keep_the_room_of_the_first_step() {
+        for n in [1, 2, 3, 5, 16, 37, 64, 128] {
+            let _scope = ParamCache::new(&[], true, n).enter();
+            let buffers = SharedBuffers::default();
+            let step = |step: usize| -> Vec<_> {
+                let value = |i: usize| Arc::from([(1000 * step + i) as f64]);
+                (0..n).map(|i| buffers.shared(0, value(i))).collect()
+            };
+            // What a removed entry leaves behind lowers the capacity, and
+            // only new memory raises it.
+            let room = || buffers.0.lock().unwrap()[0].by_hash.capacity();
+            let mut in_use = step(0);
+            let first = room();
+            assert!(first <= 32 * n, "{n} in use: room for {first}");
+            for k in 1..200 {
+                // All new values are there before the old ones go.
+                in_use = step(k);
+                assert!(room() <= first, "{n} in use, step {k}");
+            }
+            drop(in_use);
+        }
+    }
+
+    #[test]
+    fn buffers_made_by_columns_alone_are_shared_while_one_is_in_use() {
+        let buffers = SharedBuffers::default();
+        let made = |x: f64| buffers.shared(0, Arc::from([x]));
+        let alone = [made(1.0), made(1.0), made(1.0)];
+        assert!(!Arc::ptr_eq(&alone[0], &alone[1]));
+        let _scope = ParamCache::new(&[], true, 2).enter();
+        let [first, second, third] = alone;
+        assert!(Arc::ptr_eq(&first, &made(1.0)));
+        drop((first, second));
+        assert!(Arc::ptr_eq(&third, &made(1.0)));
     }
 
     #[test]

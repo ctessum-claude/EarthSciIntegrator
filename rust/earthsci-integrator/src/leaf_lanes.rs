@@ -130,6 +130,7 @@ impl CallArgs {
             stops: &[],
             no_reuse: &[],
             replay: None,
+            replay_shards: None,
             record_stages: false,
             tight_newton: self.tight_newton,
             macro_step: self.macro_step,
@@ -870,6 +871,15 @@ impl<'a> Stages<'a> {
     }
 }
 
+/// The lists of a [`HostLanes`], kept from one attempt to the next.
+#[derive(Default)]
+pub(crate) struct HostLists {
+    /// The lanes that form their Jacobian.
+    forming: Vec<usize>,
+    /// Whether each lane's matrix was factored.
+    factored: Vec<bool>,
+}
+
 /// The host's lock-step execution of a Rosenbrock attempt over a batch of
 /// [`LaneLeaf`]s (D232): each evaluation is one round of the batch
 /// ([`crate::lanes::round`]), every lane's evaluation at its cells served
@@ -880,6 +890,7 @@ pub(crate) struct HostLanes<'l, 'a, T: Scalar, S> {
     pub lanes: &'l mut [Option<LaneLeaf<'a, T>>],
     /// The lanes' factors when `static_block_lu` serves them together.
     pub factors: &'l mut StaticLanes<T>,
+    pub lists: &'l mut HostLists,
     /// Enters lane `l`'s group scope, and the scope of its faults or those of
     /// its trial, for the duration of its evaluations.
     pub scope: &'l dyn Fn(usize) -> S,
@@ -915,7 +926,8 @@ impl<'a, T: Scalar, S> HostLanes<'_, 'a, T, S> {
         let lanes = &mut *self.lanes;
         // The lanes run one leaf, which binds the same parameters in each.
         let first = ls.first().and_then(|&l| lanes[l].as_ref());
-        let own = first.map_or(Vec::new(), |r| r.leaf.binds.iter().map(|b| b.0).collect());
+        let leaf = first.map(|r| r.leaf);
+        let own = leaf.iter().flat_map(|l| l.binds.iter().map(|b| b.0));
         let run = |l: usize| {
             let _s = scope(l);
             f(lanes[l].as_mut().expect("an active lane"));
@@ -1019,16 +1031,17 @@ impl<T: Scalar, S> RosLanes for HostLanes<'_, '_, T, S> {
         }
     }
     fn jac(&mut self, ls: &[usize]) {
-        // A step attempted again after a rejection starts at the same state.
-        let ls: Vec<usize> = (ls.iter().copied())
-            .filter(|&l| !self.lane(l).jac_kept)
-            .collect();
-        for &l in &ls {
-            self.within(l, LaneLeaf::take_kept);
+        let mut forming = std::mem::take(&mut self.lists.forming);
+        forming.clear();
+        for &l in ls {
+            // A step attempted again after a rejection starts at the same state.
+            if !self.lane(l).jac_kept {
+                self.within(l, LaneLeaf::take_kept);
+                if self.lane(l).forms_jacobian() {
+                    forming.push(l);
+                }
+            }
         }
-        let forming: Vec<usize> = (ls.iter().copied())
-            .filter(|&l| self.lane(l).forms_jacobian())
-            .collect();
         if !forming.is_empty() {
             self.evaluate(
                 &forming,
@@ -1037,41 +1050,59 @@ impl<T: Scalar, S> RosLanes for HostLanes<'_, '_, T, S> {
                 LaneLeaf::jac,
             );
         }
+        self.lists.forming = forming;
     }
-    fn factor(&mut self, ls: &[usize]) -> Vec<bool> {
+    fn factor(&mut self, ls: &[usize]) -> &[bool] {
+        let mut factored = std::mem::take(&mut self.lists.factored);
+        factored.clear();
         // The second run of a trial's pair has the factors of the first's.
         let lanes = &*self.lanes;
         let lane = |l: usize| lanes[l].as_ref().expect("an active lane");
-        let forming = || (ls.iter().copied()).filter(|&l| lane(l).matrix != Matrix::Factors);
-        let works = forming().map(|l| (l, lane(l).ros_ref(), lane(l).cur().h));
-        let m = lane(ls[0]).m;
-        if let Some(ok) = self.factors.factor(m, works) {
-            let mut ok = ok.to_vec();
-            let formed: Vec<usize> = forming().collect();
+        let forming = |l: usize| lane(l).matrix != Matrix::Factors;
+        let formed = ls.iter().filter(|&&l| forming(l)).count();
+        let works = (ls.iter().copied().filter(|&l| forming(l)))
+            .map(|l| (l, lane(l).ros_ref(), lane(l).cur().h));
+        let shared = match self.factors.factor(lane(ls[0]).m, works) {
+            Some(ok) => {
+                factored.extend_from_slice(ok);
+                true
+            }
+            None => false,
+        };
+        if shared {
             // Lanes that solve with factors of their own solve apart, and the
             // first run of a pair hands its factors on.
-            let apart = formed.len() < ls.len();
-            for (i, &l) in formed.iter().enumerate() {
+            let apart = formed < ls.len();
+            let mut i = 0;
+            for &l in ls {
                 let lane = self.lanes[l].as_mut().expect("an active lane");
+                if lane.matrix == Matrix::Factors {
+                    continue;
+                }
                 if apart || matches!(lane.role, Some((TrialRole::First(_), _))) {
                     self.factors.give(i, lane.ros());
                 }
+                i += 1;
                 lane.count_factorization();
                 self.within(l, |lane| lane.keep_start_jacobian());
             }
             if apart {
                 self.factors.leave();
-                let mut of = formed.iter().zip(&ok).peekable();
-                let all = ls
-                    .iter()
-                    .map(|&l| of.next_if(|f| *f.0 == l).is_none_or(|f| *f.1));
-                ok = all.collect();
+                // From the lanes that formed a matrix to every lane of the
+                // call, last first, so that no result is read once replaced.
+                factored.resize(ls.len(), true);
+                for (at, &l) in ls.iter().enumerate().rev() {
+                    factored[at] = self.lane(l).matrix == Matrix::Factors || {
+                        i -= 1;
+                        factored[i]
+                    };
+                }
             }
-            return ok;
+        } else {
+            factored.extend(ls.iter().map(|&l| self.within(l, LaneLeaf::factor)));
         }
-        ls.iter()
-            .map(|&l| self.within(l, LaneLeaf::factor))
-            .collect()
+        self.lists.factored = factored;
+        &self.lists.factored
     }
     fn singular(&mut self, ls: &[usize]) {
         for &l in ls {
