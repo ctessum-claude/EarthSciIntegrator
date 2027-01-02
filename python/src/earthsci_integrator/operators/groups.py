@@ -12,7 +12,7 @@ That state and the group's cell follow the buffers of data that every operator t
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
-from functools import cached_property
+from functools import cached_property, partial
 from math import prod
 from typing import Any, cast
 
@@ -256,6 +256,16 @@ class GroupDocument:
     @property
     def blocks(self) -> Mapping[str, Block]:
         return self._outputs[0]
+
+    def slices(self, name: str, axis: str) -> tuple[int, int]:
+        """Stride and count along an index set of the compacted output."""
+        shape = list(self._shape_of(name))
+        if name not in self.over_domain:
+            for dim in self._along(name):
+                if dim is not None:
+                    shape[dim] = 1
+        dim = self.whole.index_sets[name].index(axis)
+        return prod(shape[:dim]), shape[dim]
 
     def elements_of(self, name: str) -> AtCell:
         """Return which elements of a state over the whole domain it computes."""
@@ -724,6 +734,7 @@ class _Builder:
     def equations(self, name: str) -> AlgebraicEquations:
         whole = self.problem.algebraic[name]
         observeds, invariant = whole.observeds, whole.invariant
+        group_slices = None
         if observeds is not None:
             assert isinstance(observeds, PlannedObserveds)
             document, outputs = observeds.sampler.document, observeds.sampler.outputs
@@ -738,6 +749,11 @@ class _Builder:
                 whole_too={far[each]: outputs[each] for each in far},
             )
             outputs = {**outputs, **{name: name for name in far.values()}}
+
+            def slices(observed: str, axis: str) -> tuple[int, int]:
+                return cast(GroupDocument, own).slices(outputs[observed], axis)
+
+            group_slices = slices
             sampler = replace(observeds.sampler, document=own, outputs=outputs)
             observeds = replace(observeds, sampler=sampler, frozen_names=far)
             if (frozen := observeds.frozen) is not None:
@@ -752,7 +768,8 @@ class _Builder:
             invariant = self.sampler(invariant)
         return replace(
             whole,
-            arrays={each: self._array(name, each) for each in whole.arrays},
+            group_array=partial(self._array, name),
+            group_slices=group_slices,
             observeds=observeds,
             invariant=invariant,
         )
@@ -782,16 +799,17 @@ class _Builder:
             )
         return read
 
-    def _array(self, operator: str, name: str) -> GroupArray:
+    def _array(self, operator: str, name: str, unknown: str) -> GroupArray:
         """Return an array that is a bound or a scale of unknowns, which has their shape."""
         values = np.asarray(self.problem.algebraic[operator].arrays[name])
         if values.size == 1:
             return GroupArray(values, AtCell.of((1,), [None] * len(self.frame.sets)))
-        written = self.problem.operators[operator].entry["writes"]  # type: ignore[attr-defined]
-        for state in self.frame.whole.variables:
-            if state.name in written and state.size == values.size:
-                return GroupArray(values, AtCell.of(state.shape, self.frame.axes[state.name]))
-        raise ConfigError(f"{name!r} has {values.size} elements, as no unknown of {operator!r} has")
+        state = next(each for each in self.frame.whole.variables if each.name == unknown)
+        if values.size != state.size:
+            raise ConfigError(
+                f"{name!r} has {values.size} elements, not {state.size} like {unknown!r}"
+            )
+        return GroupArray(values, AtCell.of(state.shape, self.frame.axes[unknown]))
 
     def map(self, name: str) -> PlannedMap:
         whole = _map_of(self.problem, name)
@@ -964,9 +982,20 @@ class _Compared:
 
         return [earthsci_ast.element_reads(reader.program) for reader in self.readers]
 
+    @cached_property
+    def _by_group(self) -> list[np.ndarray | None]:
+        """Each cell has the same number of elements of a grouped entry."""
+        return [
+            None if groups is None else groups.argsort(kind="stable").reshape(self.frame.count, -1)
+            for _, groups in self._groups_of
+        ]
+
     def of(self, group: int) -> list[np.ndarray]:
         """Return the elements of each entry that a group compares."""
-        every = [np.arange(size) for size, _ in self._groups_of]
+
+        def every(k: int) -> np.ndarray:
+            return np.arange(self._groups_of[k][0])
+
         read: dict[int, np.ndarray] = {}
         for reader, report in zip(self.readers, self._reports, strict=True):
             held = set(reader.observeds) & set(self.regimes)
@@ -980,7 +1009,7 @@ class _Compared:
                             f"{name!r}, which does not have each of its sets once and is read at "
                             "every element, beside a regime that no leaf holds"
                         )
-                    more = every[k] if own.at is None else np.asarray(own.at, np.int64)
+                    more = every(k) if own.at is None else np.asarray(own.at, np.int64)
                 read[k] = np.union1d(read.get(k, more), more)
         cells = {group}
         for k, elements in read.items():
@@ -988,14 +1017,14 @@ class _Compared:
                 cells.update(groups[elements].tolist())
 
         def at(k: int, cells: set[int]) -> np.ndarray:
-            groups = self._groups_of[k][1]
-            return every[k] if groups is None else np.flatnonzero(np.isin(groups, list(cells)))
+            elements = self._by_group[k]
+            return every(k) if elements is None else elements[list(cells)].ravel()
 
         compared = [read[k] if k in read else at(k, cells) for k in range(len(self.regimes))]
         for k, regime in enumerate(self.regime_of, len(self.regimes)):
             groups = self._groups_of[regime][1]
             compared.append(
-                every[k] if groups is None else at(k, set(groups[compared[regime]].tolist()))
+                every(k) if groups is None else at(k, set(groups[compared[regime]].tolist()))
             )
         return compared
 

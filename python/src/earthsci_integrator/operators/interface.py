@@ -550,6 +550,11 @@ class AlgebraicEquations:
     """The observeds that read no unknown. A solve evaluates them once, at its start, and gives
     them to the operator, which is then a `HoldingOperator`, and to `observeds`."""
 
+    group_array: Callable[[str, str], ArrayAtGroup] | None = None
+    """Select an array parameter for a particular unknown at one group."""
+    group_slices: Callable[[str, str], tuple[int, int]] | None = None
+    """Stride and count of an observed along a norm axis at one group."""
+
     @property
     def evaluated(self) -> tuple[Any, ...]:
         """What a solve evaluates besides the residual and its Jacobian."""

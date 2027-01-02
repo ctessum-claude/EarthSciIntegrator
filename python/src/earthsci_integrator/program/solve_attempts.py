@@ -198,7 +198,11 @@ def _quantity(
                 size = prod(shape)
                 source = slice(start, start + size)
             elif source in equations.arrays:
-                source = equations.arrays[source]
+                source = (
+                    equations.arrays[source]
+                    if equations.group_array is None
+                    else equations.group_array(source, state.name)
+                )
                 size = source.size
             else:
                 raise ConfigError(f"schedule node {node!r}: nothing gives {source!r} a value")
@@ -842,6 +846,8 @@ class Invocation:
                         "the norm l1_by without its slices, which the planner finds", self.node.id
                     )
                 slices = converged.l1_stride, converged.l1_count
+                if self.equations.group_slices is not None:
+                    slices = self.equations.group_slices(converged.rel_change, converged.l1_by)
             change = RelativeChange(converged.rel_change, converged.tol or 0.0, slices)
         test = Convergence(
             residual=np.inf if converged.residual is None else converged.residual,

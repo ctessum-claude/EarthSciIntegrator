@@ -827,7 +827,9 @@ def _in_group_order(drained: _Drained, groups: Sequence[np.ndarray]) -> _Drained
         own = order(position)
         return jax.tree.map(lambda x: x[own], rows)
 
-    steps, tags = ordered(STEPS, drained.steps), groups[STEPS][order(STEPS)]
+    permutation = order(STEPS)
+    steps = jax.tree.map(lambda x: x[permutation], drained.steps)
+    tags = groups[STEPS][permutation]
     invocation = np.array(steps.invocation)
     for leaf in np.unique(steps.leaf[tags[:, 1] >= 0]):
         # Each group counted its own from 0.
@@ -835,9 +837,14 @@ def _in_group_order(drained: _Drained, groups: Sequence[np.ndarray]) -> _Drained
         keys = np.column_stack([tags[own], invocation[own]])
         begins = np.any(keys[1:] != keys[:-1], axis=1)
         invocation[own] = np.concatenate([[0], np.cumsum(begins)])
-    clips, of_group = ordered(CLIPS, drained.clips), groups[CLIPS][order(CLIPS)][:, 1] >= 0
+    clip_order = order(CLIPS)
+    clips = jax.tree.map(lambda x: x[clip_order], drained.clips)
+    of_group = groups[CLIPS][clip_order, 1] >= 0
     step = np.array(clips.step)
-    step[of_group] = np.argsort(order(STEPS))[step[of_group]]
+    if of_group.any():
+        inverse = np.empty_like(permutation)
+        inverse[permutation] = np.arange(permutation.size)
+        step[of_group] = inverse[step[of_group]]
     solutions = MASKS + len(drained.masks)
     return _Drained(
         steps=steps._replace(invocation=invocation),  # type: ignore[arg-type]

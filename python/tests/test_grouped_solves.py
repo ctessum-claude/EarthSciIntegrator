@@ -83,3 +83,31 @@ def test_a_jacobian_kept_over_the_subcycle(tmp_path, kind, kept, per_solve):
         assert each.solves.jacobians == per_solve
     # Both iterations end at a residual of 1e-12 for a z of order 1, and s is its integral.
     np.testing.assert_allclose(result.final_state, each.final_state, rtol=1e-9)
+
+
+def test_change_by_level_matches_independent_cells(tmp_path):
+    model, config = cases.boxes_with_change_test()
+    model["index_sets"]["level"] = {"kind": "interval", "size": 2}
+    box = model["models"]["Box"]
+    box["variables"]["convergence"]["shape"].append("level")
+    box["equations"][-1]["rhs"] = cases.over_cells(
+        cases.op("ifelse", cases.op("<", "j", 2), cases.at("z"), 1.0),
+        output_idx=["i", "j"],
+        ranges={"i": {"from": "cell"}, "j": {"from": "level"}},
+    )
+    method = cases.node_of(config)["subcycle"]["sequence"][0]["method"]
+    method["converged"].update(norm={"l1_by": "level"}, tol=0.012)
+    plan = loaded(tmp_path, (model, config))
+
+    def solve(c):
+        # Each level has one element, so their combined norm is hypot(z, 1).
+        z = 0.0
+        for _ in range(50):
+            change = (c - z - z**3) / (1 + 3 * z**2)
+            z += change
+            if abs(change) <= 0.012 * np.hypot(z, 1):
+                return z
+        pytest.fail("independent Newton solve did not converge")
+
+    expected = [solve(c) for c in box["variables"]["c"]["default"]]
+    np.testing.assert_allclose(value(plan, finished(plan).final_state, "Box.z"), expected)
