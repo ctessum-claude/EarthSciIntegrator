@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from agree import assert_same_choices
 from earthsci_integrator import Capacities, UnsupportedError, replay, run
 from earthsci_integrator.host.replay import Spans
 from earthsci_integrator.host.tape import LeafRecord
@@ -473,8 +474,7 @@ def test_a_macro_step_that_is_taken_again_decides_again():
     most = max(r.accepted for r in whole.tape.records if isinstance(r, LeafRecord))
     options = replace(spec.options, capacities=Capacities(accepted_steps=most + 1))
     again = run(replace(spec, options=options))
-    assert again.tape == whole.tape
-    np.testing.assert_array_equal(again.final_state, whole.final_state)
+    assert_same_choices(again, whole)
 
 
 def test_a_run_that_fails_returns_the_state_before_the_macro_step():
@@ -516,7 +516,7 @@ def test_only_aligned_array_reads_prove_independence():
 
 
 @pytest.mark.parametrize("sliding", [False, True])
-def test_independent_cells_take_constant_grid_calls(sliding):
+def test_independent_cells_take_constant_grid_calls(sliding, host_callbacks):
     def calls(n):
         seen = []
 
@@ -543,7 +543,7 @@ def test_independent_cells_take_constant_grid_calls(sliding):
     assert calls(4) == calls(64) == (2, 2 if sliding else 0)
 
 
-def test_rejected_crossing_below_dtmin(monkeypatch):
+def test_rejected_crossing_below_dtmin(monkeypatch, host_callbacks):
     attempts = []
     original = switching.Watcher.ending
 
@@ -597,7 +597,7 @@ def test_frozen_fault_at_initial_surface():
     assert found.fault.check == 4
 
 
-def test_rk4_location_only_evaluates_stages(monkeypatch):
+def test_rk4_location_only_evaluates_stages(monkeypatch, host_callbacks):
     searches = []
     original = switching.Watcher.ending
 

@@ -9,6 +9,7 @@ import shutil
 from dataclasses import replace
 from types import SimpleNamespace
 
+import jax
 import numpy as np
 import pytest
 import zarr
@@ -27,6 +28,7 @@ from earthsci_integrator.conformance.adjoint_checks import dot_product_mismatch
 from earthsci_integrator.forcing import DataBuffer
 from earthsci_integrator.host.forcing import DeviceForcing
 from earthsci_integrator.operators.interface import DataWindow
+from earthsci_integrator.program.segment import compiler_options
 from earthsci_integrator.schedule import GradientOutput, MapNode, SequenceNode
 from planner import needs_compiler, needs_planner
 
@@ -172,6 +174,23 @@ def test_data_that_only_the_initial_state_document_reads(tmp_path):
     np.testing.assert_allclose(made.u0, np.repeat([factor, 0.0], [3, 6]), rtol=1e-13)
     np.testing.assert_allclose(of_records(made, "Store.s")[0], np.full(3, factor), rtol=1e-13)
     assert_identity(plan, made)
+
+
+@pytest.mark.parametrize("rounding", ["fast", "reproducible"])
+def test_every_program_of_the_gradient_is_compiled_with_the_rounding(monkeypatch, rounding):
+    """Those of the run, its replay, the reverse of its steps and that of the initial state."""
+    asked, original = [], jax.stages.Lowered.compile
+
+    def compiled(self, compiler_options=None):
+        asked.append(compiler_options or {})
+        return original(self, compiler_options)
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", compiled)
+    spec = golden("initial_condition/auto").spec
+    asked.clear()
+    made = gradient(replace(spec, options=replace(spec.options, rounding=rounding)))
+    assert made.run.rounding == rounding
+    assert asked == [compiler_options(jax.default_backend(), rounding)] * 4
 
 
 def test_from_a_given_state_the_inputs_act_through_the_steps_alone():

@@ -67,7 +67,15 @@ from .method import (
     StepResult,
     step_method,
 )
-from .records import STEPS, Records, StepRecords, append_clip, append_step, write_sample
+from .records import (
+    STEPS,
+    Records,
+    StepRecords,
+    append_clip,
+    append_state,
+    append_step,
+    write_sample,
+)
 from .status import ReturnCode, Status, first_document_fault, first_fault
 from .step_counts import FixedStepCalls, counted_by_host
 from .step_start import Lasting, StepConstants, StepStart, held_observeds
@@ -512,6 +520,8 @@ def _with_given_steps(node: StepOptions, context: BuildContext, system: LeafSyst
                     lambda records: records,
                     records,
                 )
+            if context.keeps_states:
+                records = append_state(records, equations.place(u))
             if records.kept is not None:
                 assert table_number is not None  # every leaf of a replay has a table
                 own = made.kept if watch is None else KeptInMode(made.kept, watch.mode.side)
@@ -975,6 +985,13 @@ def _with_chosen_steps(
                 records = lax.cond(
                     advances,
                     lambda records: append_step(records, row),
+                    lambda records: records,
+                    records,
+                )
+            if context.keeps_states:
+                records = lax.cond(
+                    advances,
+                    lambda records: append_state(records, equations.place(u)),
                     lambda records: records,
                     records,
                 )

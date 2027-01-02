@@ -23,7 +23,7 @@ from ..host.driver import describe_failure
 from ..host.forcing import DeviceForcing
 from ..host.results import Checkpoint
 from ..kernels.explicit import first_failed
-from ..operators.interface import InitialState, no_document_fault
+from ..operators.interface import Forcing, InitialState, no_document_fault
 from ..parts import Parts, decisive_times
 from ..problem import RunSpec
 from ..program.carry import (
@@ -55,6 +55,15 @@ _MOST_MACRO_STEPS = 1024
 _MOST_BYTES = 2**26
 """The memory for what one span keeps, when `Capacities.accepted_steps` does not say. There is
 always room for one macro step."""
+
+
+class _Start(NamedTuple):
+    """What the equations of the initial state read."""
+
+    u: jax.Array
+    p: jax.Array
+    t: jax.Array
+    forcing: Forcing
 
 
 type ReverseProgram = Callable[[ReverseCarry, ReverseInputs], ReverseCarry]
@@ -282,19 +291,26 @@ class Sweep:
         self, initial_state: InitialState, carry: ReverseCarry, first: Replayed
     ) -> ReverseCarry:
         """Return the cotangents with those that the initial state takes to the inputs."""
-        own, count = carry.cotangents, self.wanted.count
-        t, forcing = jnp.float64(first.start.t), first.inputs.buffers
-        by_parameters, by_data = jax.jit(initial_state.vjp)(
-            jnp.asarray(first.start.u), jnp.asarray(first.start.p), t, forcing, own.u
+        count = self.wanted.count
+
+        def through(carry: ReverseCarry, inputs: _Start) -> ReverseCarry:
+            own = carry.cotangents
+            by_parameters, by_data = initial_state.vjp(*inputs, own.u)
+            p, fault = own.p, own.fault
+            if by_parameters is not None and self.wanted.parameters:
+                p = p.at[:count].add(by_parameters.value)
+                fault = first_failed(fault, by_parameters.fault)
+            if by_data is not None and self.wanted.windows:
+                p = p.at[count : count + self.wanted.size_of_data].add(by_data.value)
+                fault = first_failed(fault, by_data.fault)
+            return carry._replace(cotangents=own._replace(p=p, fault=fault))
+
+        start = first.start
+        u, p, t = jax.device_put(
+            (start.u, start.p, np.float64(start.t)), self.context.options.device
         )
-        p, fault = own.p, own.fault
-        if by_parameters is not None and self.wanted.parameters:
-            p = p.at[:count].add(by_parameters.value)
-            fault = first_failed(fault, by_parameters.fault)
-        if by_data is not None and self.wanted.windows:
-            p = p.at[count : count + self.wanted.size_of_data].add(by_data.value)
-            fault = first_failed(fault, by_data.fault)
-        return carry._replace(cotangents=own._replace(p=p, fault=fault))
+        inputs = _Start(u, p, t, first.inputs.buffers)
+        return self._compile(through, carry, inputs)(carry, inputs)
 
     def _data_taken(self, carry: ReverseCarry, epoch: int, of_data: DataGradient) -> ReverseCarry:
         """Add the derivatives by the data to those by its records, after the steps of an epoch
@@ -508,7 +524,12 @@ class Sweep:
         options = self.context.options
         self.compilations += not options.disable_jit
         return compile_segment(
-            segment, carry, inputs, device=options.device, disable_jit=options.disable_jit
+            segment,
+            carry,
+            inputs,
+            device=options.device,
+            rounding=options.rounding,
+            disable_jit=options.disable_jit,
         )
 
 

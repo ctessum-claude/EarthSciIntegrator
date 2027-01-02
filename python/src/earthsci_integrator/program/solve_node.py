@@ -78,6 +78,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
     bind = bind_parameters(node, context)
     number, node_number = context.solve_numbers[node.id], context.node_numbers[node.id]
     cursor = context.solve_cursors + number, 0
+    history = context.options.history
     kept, scaling = context.map_numbers.get(node.id), recovery_scaling(node, context)
 
     def assigned(carry: Carry, usable: jax.Array, z: jax.Array, last_pass: jax.Array) -> Carry:
@@ -87,7 +88,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
         return carry._replace(u=u)
 
     def recorded(carry: Carry, row: SolutionRecords) -> Carry:
-        if not context.options.history or context.for_adjoint:
+        if not history or context.for_adjoint:
             return carry
         return carry._replace(records=append_solution(carry.records, number, row))
 
@@ -149,7 +150,7 @@ def build_solve(node: SolveNode, context: BuildContext) -> NodeFunction:
         carry = carry._replace(status=status, counts=carry.counts.with_solve(number, solved.work))
         usable = status.code == ReturnCode.Success
         carry = assigned(carry, usable, solved.z, solved.last_pass)
-        if node.method.recover:
+        if history and node.method.recover:
             row = RecoveryRecords(jnp.int32(number), interval.t0, solved.iterations, solved.actions)
             carry = carry._replace(
                 records=lax.cond(

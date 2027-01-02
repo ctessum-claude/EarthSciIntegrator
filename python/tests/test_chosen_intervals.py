@@ -12,6 +12,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from agree import assert_same_choices
 from earthsci_integrator import (
     ConfigError,
     ReplayMismatchError,
@@ -294,8 +295,12 @@ def test_a_full_buffer_loses_nothing():
     small = Capacities(intervals=2, accepted_steps=2, macro_steps=3, checkpoints=2)
     with pytest.warns(RuntimeWarning, match="larger record buffers"):
         result = run(replace(spec, options=replace(spec.options, capacities=small)))
-    assert result.tape == whole.tape
-    np.testing.assert_array_equal(result.final_state, whole.final_state)
+    assert_same_choices(result, whole)
+    records = list(result.tape.records)
+    k = next(i for i, r in enumerate(records) if isinstance(r, SubcycleRecord) and r.substeps)
+    records[k] = replace(records[k], substeps=records[k].substeps[:-1])
+    with pytest.raises(AssertionError):
+        assert_same_choices(replace(result, tape=Tape(tuple(records))), whole)
     assert len(result.checkpoints) == len(whole.checkpoints)
 
 

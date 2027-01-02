@@ -141,8 +141,8 @@ class Carry(NamedTuple):
     """f64[`every` nodes]: the end of the last firing, or the start of the run."""
     warm: tuple[jax.Array, ...]
     """f64: the model's initial value of the unknowns of each `solve` node, indexed by
-    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with `warm_start: "initial"` starts from them, and so does a
-    recovery that reverts to them."""
+    `solve_numbers`, and then of each of `BuildContext.initializations`. A node with
+    `warm_start: "initial"` starts from them, and so does a recovery that reverts to them."""
     integrals: jax.Array
     """f64[0 or 1]: the integral of `BuildContext.integrand` from the start of the run."""
     cursors: jax.Array
@@ -440,6 +440,7 @@ def record_buffers(
     masks: tuple[int, ...] | None = None,
     solutions: tuple[int, ...] | None = None,
     checkpoints: int = 0,
+    states: int = 0,
 ) -> Records:
     """Return empty record buffers for a run, with the given number of rows in each.
 
@@ -455,6 +456,7 @@ def record_buffers(
         dtype=carry.u.dtype,
         clips=(clips, context.clip_bytes),
         intervals=intervals,
+        states=states,
         masks=tuple(zip(masks or [0] * len(widths), widths, strict=True)),
         solutions=tuple(
             (rows, *of_node)
