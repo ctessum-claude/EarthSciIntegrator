@@ -663,6 +663,14 @@ fn program_dofs(prog: &RhsProgram, skip: impl Fn(&str) -> bool) -> Dofs {
     )
 }
 
+/// The states of a layout by their first DOF.
+fn names_by_dof(lv: &Dofs) -> BTreeMap<usize, String> {
+    lv.states
+        .iter()
+        .map(|(name, (start, _))| (*start, name.clone()))
+        .collect()
+}
+
 /// Where a document's parameter takes its value from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ParamSource {
@@ -4287,6 +4295,34 @@ fn scan_scoped_entries(all: usize, count: usize, groups: usize) -> bool {
     groups > 1 && count.saturating_mul(groups.ilog2() as usize) >= all
 }
 
+/// Where `index` has the entries of a cell, given by its 1-based indices:
+/// its column-major position over the axes.
+fn cell_position(index: &crate::operator::CellEntries, cell: &[i32]) -> Option<usize> {
+    let (mut pos, mut stride) = (0usize, 1usize);
+    for (&i, &n) in cell.iter().zip(&index.extents) {
+        pos += (i as usize).checked_sub(1)? * stride;
+        stride *= n;
+    }
+    Some(pos)
+}
+
+/// The entries at a scope's cells.
+enum ScopedEntries<'a> {
+    /// Those of one cell, at its position in the index.
+    Cell(Arc<crate::operator::CellEntries>, usize),
+    Cells(Cow<'a, [JacobianEntry]>),
+}
+
+impl std::ops::Deref for ScopedEntries<'_> {
+    type Target = [JacobianEntry];
+    fn deref(&self) -> &[JacobianEntry] {
+        match self {
+            Self::Cell(index, pos) => index.cells.get(pos).map_or(&[], Vec::as_slice),
+            Self::Cells(entries) => entries,
+        }
+    }
+}
+
 /// Select the entries at these cells in point order. The cell buckets are
 /// disjoint and each is already in point order.
 fn entries_at_cells<'a>(
@@ -4299,12 +4335,7 @@ fn entries_at_cells<'a>(
     let mut groups = Vec::new();
     let mut count = 0;
     for cell in cells.chunks(d) {
-        // The cell's 1-based indices, column-major over the axes.
-        let (mut pos, mut stride) = (0usize, 1usize);
-        for (&i, &n) in cell.iter().zip(&index.extents) {
-            pos += (i as usize).checked_sub(1)? * stride;
-            stride *= n;
-        }
+        let pos = cell_position(index, cell)?;
         if let Some(entries) = index.cells.get(&pos) {
             // Repeated cells overwrite the same slots in the document.
             if cells.len() <= d || seen.insert(pos) {
@@ -4780,6 +4811,33 @@ impl PlannedOperator {
             .collect()
     }
 
+    /// How the reverse product `kind` (`vjp` or a second-order product) reads
+    /// the model, when the plan gives it: for its lanes.
+    pub(crate) fn product_map(&self, kind: &str) -> Option<crate::lanes::ProductMap<'_>> {
+        if kind == "vjp" {
+            let v = self.vjp.as_ref()?;
+            return Some(crate::lanes::ProductMap {
+                doc: &v.doc,
+                names: &v.names,
+                src: &v.src,
+                mu: vec![&v.lam],
+                w: vec![],
+                time: false,
+                out: &v.out,
+            });
+        }
+        let h = self.hvp.get(kind)?;
+        Some(crate::lanes::ProductMap {
+            doc: &h.doc,
+            names: &h.names,
+            src: &h.src,
+            mu: h.mu.iter().map(Vec::as_slice).collect(),
+            w: h.w.iter().map(Vec::as_slice).collect(),
+            time: h.time,
+            out: &h.out,
+        })
+    }
+
     /// Adds the second-order product `kind` (spec/plan.md §6.6, D130) at
     /// the model state `u` to `out`; a fault makes `out` NaN.
     fn second_order<T: Scalar>(
@@ -4893,7 +4951,7 @@ impl PlannedOperator {
         all: &'a [JacobianEntry],
         kept: Option<&crate::operator::EntrySelection>,
         (scope, cells): &ResolvedScope,
-    ) -> Option<Cow<'a, [JacobianEntry]>> {
+    ) -> Option<ScopedEntries<'a>> {
         let sets = &scope.sets;
         let build = || -> Option<Arc<crate::operator::CellEntries>> {
             let extents = self.cell_extents(sets)?;
@@ -4921,7 +4979,11 @@ impl PlannedOperator {
             }
             None => build(),
         }?;
-        entries_at_cells(all, &index, cells)
+        if cells.len() == index.extents.len() {
+            let pos = cell_position(&index, cells)?;
+            return Some(ScopedEntries::Cell(index, pos));
+        }
+        entries_at_cells(all, &index, cells).map(ScopedEntries::Cells)
     }
 
     /// The extents along the cell axes `axes` of the operator's states that
@@ -9347,7 +9409,7 @@ impl PlannedFrozen {
             cell_elements: Mutex::new(Vec::new()),
             groups: Mutex::new(Vec::new()),
             element_cells: Mutex::new(Vec::new()),
-            columns: Default::default(),
+            columns: columns::ColumnLanes::new(files.builds.tally().host_reads_record()),
             whole: Default::default(),
             read_slots_by_dof: Default::default(),
         })
@@ -10452,28 +10514,47 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::ValuesWithResidual, String> {
-        let gather = |du: &[f64]| -> Vec<Vec<f64>> {
-            held.elements
-                .iter()
-                .zip(&self.fslots)
-                .map(|(es, slots)| es.iter().map(|&e| du[slots[e]]).collect())
-                .collect()
+        let (mut vals, mut g) = (Vec::new(), Vec::new());
+        let given = self.values_held_into(held, x, residual, p, t, &mut vals, &mut g)?;
+        Ok((vals, given.then_some(g)))
+    }
+
+    fn values_held_into(
+        &self,
+        held: &crate::algebraic::HeldElements,
+        x: &dyn Fn(usize) -> f64,
+        residual: Option<&[usize]>,
+        p: &[f64],
+        t: f64,
+        vals: &mut Vec<Vec<f64>>,
+        g: &mut Vec<f64>,
+    ) -> Result<bool, String> {
+        let n = held.elements.len().min(self.fslots.len());
+        // Lists no longer than those held before keep their buffers.
+        vals.resize_with(n, Vec::new);
+        let mut gather = |du: &[f64]| {
+            for ((v, es), slots) in vals.iter_mut().zip(&held.elements).zip(&self.fslots) {
+                v.clear();
+                v.extend(es.iter().map(|&e| du[slots[e]]));
+            }
         };
         if let (Some(dofs), Some(gs)) = (residual, &self.gslots) {
             let read = |j| read_frozen_state(&self.fromf, j, x);
             let out = self
                 .resid
                 .eval_by(read, self.nf, &self.scratch, p, t, |du| {
+                    gather(du);
                     // As the residual operator accumulates its rows.
-                    let g = dofs.iter().map(|&d| 0.0 + du[gs[d]]).collect();
-                    (gather(du), Some(g))
+                    g.clear();
+                    g.extend(dofs.iter().map(|&d| 0.0 + du[gs[d]]));
                 });
             // As `values_with_residual`: the observeds alone may succeed.
             if out.is_ok() {
-                return out;
+                return Ok(true);
             }
         }
-        Ok((self.eval_by(x, p, t, gather)?, None))
+        self.eval_by(x, p, t, gather)?;
+        Ok(false)
     }
 
     fn fixed_parameters(&self) -> &[(usize, f64, String)] {
@@ -10546,7 +10627,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
             }
             return Err(disagrees(fault.place.unwrap_or(0), &fault.text));
         }
-        match self.values_together(&points, t) {
+        match self.values_together(&points, columns.capacity, t) {
             Some(together) => {
                 for (k, found) in together.into_iter().enumerate() {
                     match found {
@@ -10742,19 +10823,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         t: f64,
         points: &[(usize, usize, usize)],
     ) -> Result<crate::algebraic::Entries, String> {
-        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
-        let held_dofs: HashMap<_, _> = held
-            .elements
-            .iter()
-            .zip(&self.fdofs)
-            .zip(frozen)
-            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
-            .collect();
-        let read = |j| match self.fromf[j] {
-            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
-            i => x(i),
-        };
-        jac.eval_by(read, self.nf, &self.scratch, p, t, |du| {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| {
             let mut a = crate::algebraic::Entries::new();
             for &(s, r, c) in points {
                 *a.entry((r, c)).or_insert(0.0) += du[s];
@@ -10775,14 +10844,7 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
         p: &[f64],
         t: f64,
     ) -> Result<crate::algebraic::Entries, String> {
-        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
-        let mut uf = self.state(x);
-        for (ds, v) in self.fdofs.iter().zip(frozen.iter().cloned()) {
-            for (&d, y) in ds.iter().zip(v) {
-                uf[d] = y;
-            }
-        }
-        jac.eval(&uf, p, t, |du| {
+        self.eval_jacobian_at(x, frozen, p, t, |du| {
             let mut a = crate::algebraic::Entries::new();
             for &(s, r, c) in &self.points {
                 *a.entry((r, c)).or_insert(0.0) += du[s];
@@ -10790,12 +10852,94 @@ impl crate::algebraic::FrozenEval for PlannedFrozen {
             a
         })
     }
+
+    fn jacobian_into(
+        &self,
+        at: crate::algebraic::FrozenJacobian<'_>,
+        p: &[f64],
+        t: f64,
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        use crate::algebraic::FrozenJacobian;
+        let FrozenJacobian::Full(x, frozen) = at else {
+            return Err("the frozen Jacobian has no evaluation at the group's elements".into());
+        };
+        let values;
+        let o = match frozen {
+            Some(o) => o,
+            None => {
+                values = self.values(x, p, t)?;
+                &values
+            }
+        };
+        self.eval_jacobian_at(x, o, p, t, |du| out.points(&self.points, du))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn jacobian_selected_into(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        points: &[(usize, usize, usize)],
+        out: &mut crate::algebraic::JacobianEntries,
+    ) -> Result<(), String> {
+        self.eval_jacobian_selected(x, held, frozen, p, t, |du| out.points(points, du))
+    }
+}
+
+impl PlannedFrozen {
+    fn eval_jacobian_selected<R>(
+        &self,
+        x: &dyn Fn(usize) -> f64,
+        held: &crate::algebraic::HeldElements,
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let held_dofs: HashMap<_, _> = held
+            .elements
+            .iter()
+            .zip(&self.fdofs)
+            .zip(frozen)
+            .flat_map(|((es, ds), vals)| es.iter().zip(vals).map(|(&e, &v)| (ds[e], v)))
+            .collect();
+        let read = |j| match self.fromf[j] {
+            usize::MAX => held_dofs.get(&j).copied().unwrap_or(0.0),
+            i => x(i),
+        };
+        jac.eval_by(read, self.nf, &self.scratch, p, t, emit)
+    }
+
+    fn eval_jacobian_at<R>(
+        &self,
+        x: &[f64],
+        frozen: &[Vec<f64>],
+        p: &[f64],
+        t: f64,
+        emit: impl FnOnce(&[f64]) -> R,
+    ) -> Result<R, String> {
+        let jac = self.jac.as_ref().ok_or("no frozen Jacobian document")?;
+        let mut uf = self.state(x);
+        for (ds, v) in self.fdofs.iter().zip(frozen.iter().cloned()) {
+            for (&d, y) in ds.iter().zip(v) {
+                uf[d] = y;
+            }
+        }
+        jac.eval(&uf, p, t, emit)
+    }
 }
 
 /// A second-order product document (spec/plan.md §6.6, D130;
 /// esm-jacobian-spec §9.4) bound to its own canonical layout.
 pub(crate) struct PlannedHvp {
     doc: Document,
+    /// The product's states by their first DOF.
+    names: BTreeMap<usize, String>,
     n: usize,
     state_input: Mutex<Vec<f64>>,
     /// Each model DOF's DOF in the product's layout.
@@ -11076,6 +11220,7 @@ impl PlannedHvp {
         }
         Ok(PlannedHvp {
             doc,
+            names: names_by_dof(&lv),
             n: lv.n,
             state_input: Mutex::default(),
             src,
@@ -11185,6 +11330,8 @@ impl PlannedHvp {
 /// the outputs.
 struct PlannedProduct {
     doc: Document,
+    /// The product's states by their first DOF.
+    names: BTreeMap<usize, String>,
     n: usize,
     /// Each model DOF's DOF in the product's layout.
     src: Vec<usize>,
@@ -11318,6 +11465,7 @@ impl PlannedProduct {
         }
         Ok(PlannedProduct {
             doc,
+            names: names_by_dof(&lv),
             n: lv.n,
             src,
             lam,
@@ -12021,6 +12169,15 @@ mod tests {
     }
 
     #[test]
+    fn single_cell_without_a_bucket_has_no_entries() {
+        let index = Arc::new(crate::operator::CellEntries {
+            extents: vec![2],
+            cells: HashMap::from([(0, vec![(0, 0, 0)])]),
+        });
+        assert!(ScopedEntries::Cell(index, 1).is_empty());
+    }
+
+    #[test]
     fn entries_for_a_whole_part_borrow_the_cached_slice() {
         // Two bands over a part with DOFs at cells 2 and 4.
         let all = [(0, 0, 0), (1, 1, 1), (2, 0, 2), (3, 1, 3)];
@@ -12282,6 +12439,140 @@ mod tests {
         assert!(crate::lanes::RELAX_KERNEL_SOLVES.load(Relaxed) > before);
     }
 
+    #[test]
+    fn whole_columns_keep_the_host_width_after_a_held_refusal() {
+        use crate::algebraic::{Columns, FrozenEval, Taken};
+        use crate::profile;
+        use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
+        use earthsci_integrator_planner::kept::{KEPT_SOURCE, KEPT_STUB_URL};
+
+        // The kept value Z.k reads Z.p, which each column may set.
+        let rate = |name: &str, rhs: Value| json!({"lhs": {"op": "D", "args": [name], "wrt": "t"}, "rhs": rhs});
+        let output = format!("{FROZEN_COMPONENT}.frozen_1");
+        let kept = json!({
+            "esm": "2.4.0", "metadata": {"name": "host-refusal"},
+            "models": {
+                "Z": {"equations": [], "variables": {"p": {"type": "parameter", "default": 1.0}}},
+                (FROZEN_COMPONENT): {
+                    "variables": {"frozen_1": {"type": "unknown", "default": 0.0}},
+                    "equations": [rate(&output, json!("Z.p"))]
+                }
+            }
+        });
+        let mut reader = kept.clone();
+        reader["data_sources"] =
+            json!({(KEPT_SOURCE): {"kind": "static", "source": {"url_template": KEPT_STUB_URL}}});
+        reader["models"]["Z"] = json!({
+            "variables": {
+                "x": {"type": "unknown", "default": 0.0},
+                "k": {"type": "parameter", "default": 0.0, "update": {
+                    "kind": "data", "source": KEPT_SOURCE, "from": {"file_variable": "Z.k"}
+                }}
+            },
+            "equations": [rate("Z.x", json!(0.0))]
+        });
+        reader["models"][FROZEN_COMPONENT]["equations"][0] =
+            rate(&output, json!({"op": "+", "args": ["Z.x", "Z.k"]}));
+        let source = BTreeMap::from([
+            ("kept.esm".into(), serde_json::to_vec(&kept).unwrap()),
+            (
+                "host-refusal.esm".into(),
+                serde_json::to_vec(&reader).unwrap(),
+            ),
+        ]);
+        let files = PlanDocs::new(
+            PlanFiles::Memory(&source, &NO_ARRAY_SLOTS),
+            test_builds(),
+            BTreeSet::from(["Z.k".into()]),
+        );
+        let tspan = (0.0, 1.0);
+        let timeline = Arc::new(ForcingTimeline::empty(0.0));
+        let params = ["Z.p".to_string()];
+        let (_, prog) = files.build_program("kept.esm", tspan).unwrap();
+        let layout = program_dofs(&prog, |_| false);
+        let doc =
+            Document::new(prog, &layout, &params, &BTreeMap::new(), timeline.clone()).unwrap();
+        let kept = Kept::new(
+            doc,
+            vec!["Z.k".into()],
+            vec![],
+            &BTreeSet::from(params.clone()),
+            layout.n,
+            0.0,
+        )
+        .unwrap();
+        timeline.set_kept(Arc::new(kept));
+        let frozen = PlannedFrozen::load(
+            &files,
+            tspan,
+            "host",
+            &json!({"frozen": ["observed"]}),
+            &Dofs::from_shapes([("Z.x".into(), vec![])]),
+            &params,
+            &BTreeMap::new(),
+            &timeline,
+            &[],
+            "host-refusal.esm",
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        let _profile = profile::TEST_PROFILE.lock().unwrap();
+        let enabled = profile::enabled();
+        profile::set_enabled(true);
+        let _context = profile::enter(Some(profile::register_nodes(vec![])));
+        for of in [18, 17] {
+            let params: Vec<_> = (0..of).map(|i| [1.0 + (i % 2) as f64]).collect();
+            let mut values = vec![f64::NAN; of];
+            for (k, batch) in params.chunks(16).enumerate() {
+                let first = k * 16;
+                let columns = Columns {
+                    of,
+                    first,
+                    u: (first..first + batch.len())
+                        .map(|i| vec![i as f64].into())
+                        .collect(),
+                    p: batch.iter().map(|p| &p[..]).collect(),
+                    given_u: &[],
+                    given_p: &[],
+                    own_p: std::slice::from_ref(&(0..1)),
+                    arrays: false,
+                    capacity: 16,
+                };
+                crate::lanes::take_max_cells_together();
+                frozen
+                    .values_at(
+                        &columns,
+                        0.0,
+                        &mut [Taken {
+                            observed: 0,
+                            to: &mut values,
+                        }],
+                    )
+                    .map_err(|e| e.text)
+                    .unwrap();
+                assert_eq!(crate::lanes::take_max_cells_together(), 16);
+            }
+            for (i, p) in params.iter().enumerate() {
+                assert!(!ParamScope::has_binding_buffers(p));
+                assert_eq!(values[i], i as f64 + p[0]);
+            }
+        }
+        let report = profile::report();
+        profile::set_enabled(enabled);
+        let reads = files.builds.tally().summary().host_reads;
+        let reason = "a value kept between evaluations reads what the columns differ in";
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].columns, Err(reason.to_string()));
+        assert!(report["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["document"] == reads[0].document && row["host_reason"] == reason));
+    }
+
     fn grouped_relax_fixture() -> (PlannedOperator, PlannedFrozen) {
         use earthsci_integrator_planner::derived::FROZEN_COMPONENT;
 
@@ -12465,40 +12756,6 @@ mod tests {
                 wide::SOURCE_VISITS.get(),
                 frozen.resid.prog.read_slots().count()
             );
-        }
-
-        // A whole-column fallback spans a full batch and a singleton tail.
-        use crate::algebraic::{Columns, FrozenEval, Taken};
-        let params = [[1.0]; 65];
-        let columns = Columns {
-            of: params.len(),
-            first: 0,
-            u: (0..params.len())
-                .map(|i| vec![i as f64; 4].into())
-                .collect(),
-            p: params.iter().map(|p| &p[..]).collect(),
-            given_u: &[],
-            given_p: &[],
-            own_p: &[],
-            arrays: false,
-            capacity: 1, // Decline the held program.
-        };
-        let mut values = vec![f64::NAN; 4 * columns.of];
-        let mut to = [Taken {
-            observed: 0,
-            to: &mut values,
-        }];
-        crate::lanes::take_max_cells_together();
-        frozen
-            .values_at(&columns, 0.0, &mut to)
-            .map_err(|e| e.text)
-            .unwrap();
-        assert_eq!(crate::lanes::take_max_cells_together(), 64);
-        for (i, p) in params.iter().enumerate() {
-            assert!(!ParamScope::has_binding_buffers(p));
-            for row in values.chunks_exact(columns.of) {
-                assert_eq!(row[i], i as f64);
-            }
         }
 
         for dofs in [[0, 1], [2, 3]] {

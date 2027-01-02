@@ -120,8 +120,8 @@ python -m earthsci_integrator.conformance run --suite m1 --out DIR
 python -m earthsci_integrator.conformance check --suite m1 --out DIR
 ```
 
-`run --rounding fast` runs the cases with a run's default instead of `reproducible` (see above). The file
-`<case>.configuration.jsonl` beside each result says which it was, and on what kind of device.
+`run --rounding fast` runs the cases with a run's default instead of `reproducible` (see above). The field
+`device_stepper` of each result file says which it was, as its `configuration`, and on what kind of `device`.
 
 The result file of a case that asks for a gradient has one, unless the adjoint is not implemented.
 `tests/conformance/m1/compare_results.py` compares the files with those of the other implementations.

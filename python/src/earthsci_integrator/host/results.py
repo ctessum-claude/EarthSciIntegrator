@@ -155,7 +155,8 @@ def write_result(
 ) -> None:
     """Write a successful run as a result file (spec/toy-problems.md §3).
 
-    `case` is the conformance case's id. The producer is `"python"`. `derivative` holds the
+    `case` is the conformance case's id. The producer is `"python"`, and the configuration of
+    its `device_stepper` is the `RunOptions.rounding` by the same name. `derivative` holds the
     run's functional and its gradient with respect to `u0` and `p`, if it has them. Raises `RunError` for
     a run that failed.
     """
@@ -164,6 +165,7 @@ def write_result(
     result: dict[str, Any] = {
         "case": case,
         "producer": "python",
+        "device_stepper": {"device": run.device, "configuration": run.rounding},
         "t": run.times.tolist(),
         "u": run.states.tolist(),
         "stats": {

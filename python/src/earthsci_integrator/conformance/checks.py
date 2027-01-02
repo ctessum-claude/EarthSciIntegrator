@@ -33,15 +33,17 @@ NOT_MADE = {
 """The checks that `check_case` makes for no case, and why."""
 
 
-def configuration_path(case: Case, out: str | PathLike[str]) -> Path:
-    """Return the path of the file that says what computed a case's result file."""
-    return Path(out) / f"{case.id}.configuration.jsonl"
-
-
 def rounding_of(case: Case, results: str | PathLike[str]) -> Rounding:
-    """Return the rounding of a case's files, by default that of the conformance cases."""
-    path = configuration_path(case, results)
-    return json.loads(path.read_text("utf-8"))["rounding"] if path.exists() else ROUNDING
+    """Return the rounding of a case's files, which the `device_stepper` of its result names.
+
+    A result without that field does not say, and is taken to have the rounding of the
+    conformance cases. A field without a configuration means the runtime's default
+    (spec/toy-problems.md §3).
+    """
+    raw = json.loads((Path(results) / f"{case.id}.json").read_text(encoding="utf-8"))
+    if "device_stepper" not in raw:
+        return ROUNDING
+    return raw["device_stepper"].get("configuration", RunOptions.rounding)
 
 
 def reason_not_made(case: Case, check: str, plans: Plans | None = None) -> str | None:
