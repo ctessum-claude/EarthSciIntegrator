@@ -1699,10 +1699,8 @@ function solve_attempt(ops, info::AlgebraicInfo, u, z0, p, t, m::SolveMethod, l,
         for (b, J) in enumerate(held_blocks)
             J === nothing && continue
             blockwise && !on[b] && continue
-            kept === nothing && (kept = empty(J))
-            for (rc, v) in J
-                kept[rc] = v * d[rc[1]]
-            end
+            kept === nothing && (kept = KeptRows())
+            take_rows!(kept, J, d)
             blockwise ? (fresh_b[b] = false) : (fresh = false)
         end
     end

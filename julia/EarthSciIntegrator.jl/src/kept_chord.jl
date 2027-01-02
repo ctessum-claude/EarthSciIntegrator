@@ -1,5 +1,9 @@
 # The Jacobians `newton.chord: "subcycle"` keeps (spec/methods.md §15.3, D310).
 
+"""One block's rows of a solve's Jacobian, `(row, column) => value` by position among the unknowns."""
+const KeptRows = Dict{Tuple{Int, Int}, Float64}
+const KeptBlocks = Vector{Union{Nothing, KeptRows}}
+
 """
     KeptChords()
 
@@ -12,10 +16,10 @@ which an accepted trial hands on (`accept_chords!`) and a discarded run gives
 up (`discard_chords!`).
 """
 struct KeptChords
-    at::Dict{String, Vector{Any}}
-    next::Dict{String, Vector{Any}}
+    at::Dict{String, KeptBlocks}
+    next::Dict{String, KeptBlocks}
 end
-KeptChords() = KeptChords(Dict{String, Vector{Any}}(), Dict{String, Vector{Any}}())
+KeptChords() = KeptChords(Dict{String, KeptBlocks}(), Dict{String, KeptBlocks}())
 
 accept_chords!(::Nothing) = nothing
 discard_chords!(::Nothing) = nothing
@@ -48,6 +52,14 @@ function held_chords(id, ng)
     return blocks === nothing || length(blocks) != ng || all(isnothing, blocks) ? nothing : blocks
 end
 
+"""The rows `J`, each scaled by its entry of `d`, into `to`."""
+function take_rows!(to::KeptRows, J::KeptRows, d)
+    for (rc, v) in J
+        to[rc] = v * d[rc[1]]
+    end
+    return to
+end
+
 """Node `id` formed the rows `J` of the blocks `need` in the run in progress; `grp` is each row's block."""
 function keep_chords!(id, grp, need, J)
     k = _current_chords()
@@ -55,7 +67,7 @@ function keep_chords!(id, grp, need, J)
     ng = length(need)
     blocks = get(k.next, id, nothing)
     if blocks === nothing || length(blocks) != ng
-        blocks = k.next[id] = Vector{Any}(nothing, ng)
+        blocks = k.next[id] = KeptBlocks(nothing, ng)
     end
     for b in 1:ng
         need[b] && (blocks[b] = empty(J))

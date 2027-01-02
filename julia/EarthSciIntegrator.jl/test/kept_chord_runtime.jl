@@ -131,3 +131,17 @@ end
         @test first_kept() === nothing
     end
 end
+
+@testset "taking a kept Jacobian allocates nothing" begin
+    n = 20
+    d, to = fill(2.0, n), KC.KeptRows()
+    taken(J, d, to) = @allocated KC.take_rows!(to, J, d)
+    KC.with_kept_chords() do kept
+        KC.keep_chords!("s", ones(Int, n), trues(1), Dict((i, j) => 1.0 * i for i in 1:n for j in 1:n))
+        KC.accept_chords!(kept)
+        J = only(KC.held_chords("s", 1))
+        taken(J, d, to)
+        @test length(to) == n^2 && to[(3, 4)] == 6.0
+        @test taken(J, d, to) == 0
+    end
+end
