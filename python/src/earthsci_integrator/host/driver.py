@@ -226,6 +226,7 @@ class Stepper:
             compilations=self._program.compilations - before,
             device=(spec.options.device or jax.devices()[0]).platform,
             rounding=spec.options.rounding,
+            adaptive_units=frozenset(context.adaptive_numbers),
             accepted_states=(trajectory.accepted_states if spec.options.accepted_states else None),
         )
 

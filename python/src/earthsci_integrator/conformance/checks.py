@@ -359,7 +359,11 @@ def _replay(case: Case, result: ResultFile, tape_file: Path, rounding: Rounding)
     count = len(forward.checkpoints)
     inner = np.unique(np.linspace(1, count - 2, min(5, count - 2)).round().astype(int))
     differences, found = [], ""
-    if not (np.array_equal(forward.states, result.u) and forward.tape == tape):
+    if not (
+        np.array_equal(forward.times, result.t)
+        and np.array_equal(forward.states, result.u)
+        and forward.tape == tape
+    ):
         differences.append("the files are not those of this run")
     try:
         agreement = replay_agreement(forward, replay(spec, tape))

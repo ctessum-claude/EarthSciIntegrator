@@ -134,6 +134,8 @@ class ForwardRun:
     """The kind of device that computed the run, by JAX's name of its platform."""
     rounding: Rounding
     """The `RunOptions.rounding` it was computed with."""
+    adaptive_units: frozenset[str] = frozenset()
+    """Leaf IDs whose controllers chose steps from error estimates."""
     accepted_states: np.ndarray | None = None
     """[accepted steps, degrees of freedom]: the model state after each accepted step of each
     leaf, in execution order. `None` unless `RunOptions.accepted_states` asked for them."""

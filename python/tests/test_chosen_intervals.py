@@ -296,6 +296,11 @@ def test_a_full_buffer_loses_nothing():
     with pytest.warns(RuntimeWarning, match="larger record buffers"):
         result = run(replace(spec, options=replace(spec.options, capacities=small)))
     assert_same_choices(result, whole)
+    records = list(result.tape.records)
+    k = next(i for i, r in enumerate(records) if isinstance(r, SubcycleRecord) and r.substeps)
+    records[k] = replace(records[k], substeps=records[k].substeps[:-1])
+    with pytest.raises(AssertionError):
+        assert_same_choices(replace(result, tape=Tape(tuple(records))), whole)
     assert len(result.checkpoints) == len(whole.checkpoints)
 
 

@@ -96,6 +96,25 @@ def test_programs_that_take_the_same_steps(runs):
     assert invariance_agreement(first, moved(first, "states", 1e-10)).passed
 
 
+def test_fixed_steps_do_not_relax_the_tolerance():
+    first = scaled(run(recorded_spec("explicit, fixed", accepted_states=True)))
+    second = with_step(moved(first, "states", 1e-8), longer=True)
+    found = invariance_agreement(first, second)
+    assert not found.passed and found.rtol == 1e-9
+
+
+def test_invocation_codes_keep_their_positions(runs):
+    first = runs[0]
+
+    def failed_at(index):
+        records = list(first.tape.records)
+        k = [i for i, r in enumerate(records) if isinstance(r, LeafRecord)][index]
+        records[k] = replace(records[k], retcode="MaxIters")
+        return replace(first, tape=Tape(tuple(records)))
+
+    assert not invariance_agreement(failed_at(1), failed_at(2)).passed
+
+
 def test_a_difference_passes_with_another_rejection(runs):
     """An attempt more, after which the leaf took another step, explains 1e-8 but not 1e-3."""
     first = scaled(runs[0])
