@@ -497,6 +497,10 @@ class SolveObserveds(Protocol):
         """The number of elements of each."""
 
     @property
+    def frozen_names(self) -> Mapping[str, str]:
+        """The names of those samples that `frozen` reads in place of an observed's own."""
+
+    @property
     def frozen(self) -> "HoldingOperator | None":
         """The residual with the observeds that a `picard` method freezes held at values that
         it is given, or `None` where no method freezes any. Only its Jacobian is used."""

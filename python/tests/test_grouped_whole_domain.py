@@ -12,7 +12,8 @@ import pytest
 
 import grouped_cases as cases
 import grouped_reference as reference
-from earthsci_integrator import Capacities, UnsupportedError
+from earthsci_integrator import Capacities, UnsupportedError, run
+from earthsci_integrator.host.tape import SolveRecord
 from grouped_cases import finished, groups_of, loaded, value
 from planner import needs_compiler, needs_planner
 
@@ -41,20 +42,34 @@ SOLVED = {
 }
 
 
-def frozen_reference(kind, cell):
-    """Return one group of `cases.frozen_observeds`, for states (x, z)."""
-    c, s = cases.FROZEN_C[cell], cases.FROZEN_S[cell]
-    of_next = cases.FROZEN_C[min(cell + 1, len(cases.FROZEN_C) - 1)]
+def frozen_reference(kind, cell, every_c=cases.FROZEN_C, relaxed=None):
+    """Return one group of `cases.frozen_observeds`, for states (x, z). `relaxed` has the factors
+    of 1 + z^2 and of the rest, for an attempt that follows one that fails."""
+    c, s = every_c[cell], cases.FROZEN_S[cell]
+    of_next = every_c[min(cell + 1, len(every_c) - 1)]
+
+    def attempt(z, g, factors):
+        held = None
+        for _ in range(100):
+            exact = (1 + z * z, g)
+            if abs(exact[0] * g * z - c) <= 1e-12:
+                return z
+            # The residual is affine in z with the observeds held, so that a step solves it.
+            held = [
+                now if held is None else w * now + (1 - w) * before
+                for now, before, w in zip(exact, held or exact, factors, strict=True)
+            ]
+            z = c / (held[0] * held[1])
+        return None
 
     def solve(u, t):
-        growth, z = 1 + 0.25 * t, u[1]
+        growth = 1 + 0.25 * t
         g = growth * (growth * (1 + 0.1 * of_next) if "next" in kind else 1)
-        for _ in range(100):
-            frozen = (1 + z * z) * g
-            if abs(frozen * z - c) <= 1e-12:
-                return [u[0], z]
-            z -= (frozen * z - c) / frozen
-        raise AssertionError("no convergence")
+        z = attempt(u[1], g, (1.0, 1.0))
+        if z is None and relaxed is not None:
+            z = attempt(u[1], g, relaxed)
+        assert z is not None, "no convergence"
+        return [u[0], z]
 
     return reference.Group(
         child=lambda u, t, end, held: [u[0] - (end - t) * s * u[1] * u[0], u[1]],
@@ -94,10 +109,36 @@ def test_a_frozen_jacobian_that_the_hosts_evaluate_for_one_group(tmp_path):
         loaded(tmp_path, cases.frozen_observeds("next"))
 
 
-def test_underrelaxing_what_other_groups_freeze(tmp_path):
-    recover = [{"underrelax_frozen": {"Box.H": 0.5}}]
-    with pytest.raises(UnsupportedError, match=r"underrelax_frozen of \['Box.H'\].*'groups'"):
-        loaded(tmp_path, cases.frozen_observeds("scalar and next", recover=recover))
+RELAXED = (
+    [0.21517735306777938, 0.03353164063705411, 0.9201064192020204, 0.00135772158376271],
+    [0.5723574919597688, 0.7894374024111913, 0.913636488494218, 1.0560458509861448],
+    [[9, 22, 7, 42], [7, 18, 6, 35]],
+)
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+def test_underrelaxing_what_other_groups_freeze(tmp_path, scaled):
+    """No group's solve changes the next cell's observed, so its own relaxation changes nothing but
+    rounding. All solves but 12 converge in the second attempt, as in the Rust runtime."""
+    more = {"scale": {"Box.z": "Box.H"}} if scaled else {}
+    plan = loaded(tmp_path, cases.relaxed_frozen_observeds(**more))
+    result = finished(plan)
+    x, z, counts = RELAXED
+    assert groups_of(result) == counts
+    solves = [r for r in result.tape.records if isinstance(r, SolveRecord)]
+    assert len(solves) == 146 and sum(bool(r.recover) for r in solves) == 134
+    np.testing.assert_allclose(value(plan, result.final_state, "Box.x"), x, rtol=1e-9)
+    np.testing.assert_allclose(value(plan, result.final_state, "Box.z"), z, rtol=1e-9)
+    for cell in range(4):
+        group = frozen_reference("scalar and next", cell, cases.FROZEN_STIFF_C, (0.5, 0.3))
+        u, sizes = reference.macro_steps(group, [cell + 1.0, 0.5], [0.0, 1.0, 2.0])
+        assert [len(each) for each in sizes] == [each[cell] for each in counts]
+        np.testing.assert_allclose([x[cell], z[cell]], u, rtol=1e-9)
+
+
+def test_the_same_solves_fail_without_underrelaxation(tmp_path):
+    result = run(loaded(tmp_path, cases.relaxed_frozen_observeds(recover=False)))
+    assert result.failure is not None and result.failure.code == "SolveFailure"
 
 
 # Operators that share switching surfaces, of which only some have a program for one cell

@@ -29,7 +29,6 @@ from ..schedule import (
     SolveNode,
     StepOptions,
     SubcycleNode,
-    UnderrelaxFrozen,
     walk,
 )
 from .bands import Band, read_band
@@ -740,7 +739,7 @@ class _Builder:
             )
             outputs = {**outputs, **{name: name for name in far.values()}}
             sampler = replace(observeds.sampler, document=own, outputs=outputs)
-            observeds = replace(observeds, sampler=sampler)
+            observeds = replace(observeds, sampler=sampler, frozen_names=far)
             if (frozen := observeds.frozen) is not None:
                 assert frozen.jacobian is not None
                 over = {frozen.own_names[each] for each in elsewhere}
@@ -779,20 +778,6 @@ class _Builder:
                 f"a subcycle with group over a solve whose Jacobian reads frozen observeds of "
                 f"other groups ({jacobian.path}), which the Julia and Rust runtimes evaluate for "
                 "one group only, so that the solve fails",
-                self.node.id,
-            )
-        relaxed = {
-            each
-            for node in walk(self.node.child)
-            if isinstance(node, SolveNode) and name in node.operators
-            for action in node.method.recover
-            if isinstance(action, UnderrelaxFrozen)
-            for each in action.factors
-        }
-        if both := sorted(relaxed & read):
-            raise UnsupportedError(
-                f"a subcycle with group over a solve with underrelax_frozen of {both}, which its "
-                "Jacobian reads of other groups",
                 self.node.id,
             )
         return read

@@ -69,6 +69,7 @@ class ToyObserveds:
     frozen: HoldingOperator | None = None
     residual: Callable[[jax.Array, jax.Array, _Values], jax.Array] | None = None
     """G, where one evaluation is to give both."""
+    frozen_names: Mapping[str, str] = field(default_factory=dict)
     buffers = frozenset[int]()
 
     def given(self, values: _Values) -> "ToyObserveds":

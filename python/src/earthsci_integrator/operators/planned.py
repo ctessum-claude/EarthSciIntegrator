@@ -429,6 +429,8 @@ class PlannedObserveds:
     """The unknowns whose residuals the same document computes, or none if it does not."""
     values: Mapping[str, jax.Array] = field(default_factory=dict)
     """The observeds that a solve does not change, column-major."""
+    frozen_names: Mapping[str, str] = field(default_factory=dict)
+    """The names of those samples that `frozen` reads in place of an observed's own."""
 
     @property
     def buffers(self) -> frozenset[int]:

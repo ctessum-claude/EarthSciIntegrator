@@ -63,7 +63,6 @@ Jacobian reads frozen observeds of other groups while its residual has a program
 of which the regime or a switching function does not have each of the group's index sets. Such a regime is supported if
 no leaf holds it and it has none of these sets, or if a leaf holds it, no switching function of it has one of them, and
 it is not read at every element beside a located regime that no leaf holds.
-`underrelax_frozen` of an observed that a Jacobian reads of other groups is not implemented.
 
 A construct that is not implemented yet raises `UnsupportedError`, which names it.
 

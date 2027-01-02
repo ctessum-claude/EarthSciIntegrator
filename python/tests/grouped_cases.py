@@ -519,13 +519,17 @@ FROZEN_C = (0.25, 0.5, 0.75, 1.0)
 FROZEN_S = (1.0, 2.0, 0.5, 3.0)
 
 
-def frozen_observeds(kind, **method) -> Case:
+FROZEN_STIFF_C = (2.5, 5.0, 7.5, 10.0)
+
+
+def frozen_observeds(kind, c=FROZEN_C, start=0.0, **method) -> Case:
     """z (1 + z^2) g = c and x' = -s z x, in substeps of 0.1 / (s z). The factors of z are frozen.
 
     g is 1 + t / 4, as a scalar for a `kind` of "scalar". For "next" it has the factor 1 + c / 10
-    of the next cell instead, and for "scalar and next" it is the product of both.
+    of the next cell instead, and for "scalar and next" it is the product of both. z starts at
+    `start`, and plain Picard iteration diverges for `FROZEN_STIFF_C`.
     """
-    n, growth = len(FROZEN_C), op("+", 1.0, op("*", 0.25, "t"))
+    n, growth = len(c), op("+", 1.0, op("*", 0.25, "t"))
     of_cell = over_cells(op("*", growth, op("+", 1.0, op("*", 0.1, at("c")))))
     observeds = {"nu": (["cell"], over_cells(op("+", 1.0, op("^", at("z"), 2))))}
     factor = at("nu")
@@ -536,9 +540,9 @@ def frozen_observeds(kind, **method) -> Case:
         observeds["G"] = ([], growth)
         factor = op("*", factor, "G")
     variables = {
-        "z": _variable("unknown", ["cell"], 0.0),
+        "z": _variable("unknown", ["cell"], start),
         "x": _variable("unknown", ["cell"], [i + 1.0 for i in range(n)]),
-        "c": _variable("parameter", ["cell"], list(FROZEN_C)),
+        "c": _variable("parameter", ["cell"], list(c)),
         "s": _variable("parameter", ["cell"], list(FROZEN_S)),
         **{name: _variable("unknown", shape) for name, (shape, _) in observeds.items()},
     }
@@ -566,6 +570,13 @@ def frozen_observeds(kind, **method) -> Case:
         "subcycle": {"sequence": [solve, decay]},
     }
     return _whole({"cell": n}, variables, equations, node, {"alg": "z", "decay": "x"})
+
+
+def relaxed_frozen_observeds(recover=True, **method) -> Case:
+    """The solves converge only once the frozen observeds are under-relaxed, the next cell's too."""
+    if recover:
+        method["recover"] = [{"underrelax_frozen": {"Box.H": 0.3, "Box.nu": 0.5}}]
+    return frozen_observeds("scalar and next", FROZEN_STIFF_C, 0.5, **method)
 
 
 def shared_surface(starts, leaves, alg="Tsit5") -> Case:
@@ -810,6 +821,7 @@ def all_cases() -> Iterator[tuple[str, Case]]:
     yield "unchanged regime of the next through another", regime_through(next_cell(4), 5.0)
     yield "frozen scalar", frozen_observeds("scalar")
     yield "frozen scalar and next cell", frozen_observeds("scalar and next")
+    yield "relaxed frozen observeds", relaxed_frozen_observeds()
     for leaves in ("one", "two", "frozen"):
         yield f"shared surfaces, {leaves}", shared_surface((0.05, 0.45), leaves)
     yield "rounded regime", partial_regime("rounded", (0.875, 0.0))

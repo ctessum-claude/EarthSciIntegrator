@@ -435,8 +435,10 @@ class Invocation:
         # The table of the attempts, one column for each thing in which they differ.
         method_of = jnp.array([row.method for row in rows])
         underrelax = jnp.array([row.underrelax for row in rows])
+        read_as = equations.observeds.frozen_names if equations.observeds is not None else {}
         factors = {
-            name: jnp.array([(row.frozen or {}).get(name, 1.0) for row in rows]) for name in frozen
+            read_as.get(name, name): jnp.array([(row.frozen or {}).get(name, 1.0) for row in rows])
+            for name in frozen
         }
         from_initial = jnp.array([row.from_initial for row in rows])
         scales = [
