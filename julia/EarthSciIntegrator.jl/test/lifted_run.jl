@@ -6,7 +6,6 @@
 using EarthSciIntegrator
 using Test
 import JSON
-using SHA: sha256
 @isdefined(REPO) || include("paths.jl")
 
 const LU = EarthSciIntegrator
@@ -60,7 +59,7 @@ function _lu_lifted(cell, dir; inputs = Dict())
         )
         rel = "derived/lift.1.inputs.esm"
         write(joinpath(dir, rel), JSON.json(document))
-        plan["derived"][rel] = Dict("kind" => "lift_inputs", "sha256" => bytes2hex(sha256(read(joinpath(dir, rel)))))
+        plan["derived"][rel] = Dict("kind" => "lift_inputs", "sha256" => bytes2hex(LU.sha256(read(joinpath(dir, rel)))))
         entry["inputs"] = Dict(
             "document" => rel, "evaluated" => "start", "parameters" => Dict(
                 n => Dict("per_cell" => "x" in first(inputs[n]), "value" => "FrozenEval.frozen_$i") for (i, n) in enumerate(names)

@@ -155,7 +155,8 @@ function lift_inputs(dir, plan, lift::LiftEntry, builds)
         du, prog, EarthSciAST.rhs_workspace(prog), zeros(length(du)), zeros(EarthSciAST.tile_layout(prog).n_aux),
         EarthSciAST.parameter_vector(prog), t0, EarthSciAST.default_forcing_set(prog)
     )
-    slots = program_slots(prog)
+    # Through `Any`: nothing is compiled for the type of one document's program.
+    slots = program_slots(Ref{Any}(prog)[])
     lead = last.(lift.axes)
     return map(lift.inputs) do input
         at = block_slots(slots, input.value)
@@ -270,7 +271,7 @@ function step_cell!(w::CellWorker, F::CellField, places::Vector{CellPlace}, c::I
     u = with_run_arrays(RunArrays(_next_param_id(), w.last_changeable)) do
         outer = enter_step_scope!(p)
         try
-            advance_root!(run, mode, k, F.u[:, c], ta, tb)
+            advance_node!(run, ExecCtx(k, tb - ta, Dict{String, Int}(), mode), run.root, F.u[:, c], ta, tb)
         finally
             leave_step_scope!(outer)
         end
