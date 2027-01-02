@@ -1,5 +1,6 @@
 """`RunOptions.rounding`: what it gives, and that every result says which one it had."""
 
+import json
 from dataclasses import replace
 
 import jax
@@ -8,9 +9,9 @@ import numpy as np
 import pytest
 
 from algebraic_problem import algebraic_problem, coupled
-from earthsci_integrator import ConfigError, Spans, gradient, replay, run
+from earthsci_integrator import ConfigError, RunOptions, Spans, gradient, replay, run
 from earthsci_integrator.conformance import runner
-from earthsci_integrator.conformance.cases import Suite, load_cases
+from earthsci_integrator.conformance.cases import ROUNDING, Suite, load_cases
 from earthsci_integrator.conformance.checks import check_case, rounding_of
 from earthsci_integrator.operators.interface import KeptObserveds, no_document_fault
 from earthsci_integrator.program.segment import compiler_options
@@ -137,7 +138,31 @@ def test_the_files_of_a_case_say_which(tmp_path, rounding):
     (case,) = (c for c in load_cases(suite.cases) if c.id == "advection_reaction.subcycle.fixed")
     case = replace(case, checks=({"check": "replay"},))
     runner.run_case(case, tmp_path, rounding=rounding)
+    path, tape = runner.result_paths(case, tmp_path)
+    assert set(tmp_path.iterdir()) == {path, tape}
+    device = {"device": jax.default_backend(), "configuration": rounding}
+    assert json.loads(path.read_text())["device_stepper"] == device
+    assert runner.schema_errors(path, suite.result_schema) == []
     assert rounding_of(case, tmp_path) == rounding
+    (outcome,) = check_case(case, tmp_path, "")
+    assert outcome.passed, outcome.message
+
+
+def test_a_result_file_that_does_not_say_which(tmp_path):
+    suite = Suite("m1", ROOT)
+    (case,) = (c for c in load_cases(suite.cases) if c.id == "advection_reaction.subcycle.fixed")
+    case = replace(case, checks=({"check": "replay"},))
+    runner.run_case(case, tmp_path)
+    path, _ = runner.result_paths(case, tmp_path)
+    result = json.loads(path.read_text())
+    del result["device_stepper"]["configuration"]
+    path.write_text(json.dumps(result))
+    assert rounding_of(case, tmp_path) == RunOptions().rounding
+    # A file from before the field was written.
+    del result["device_stepper"]
+    path.write_text(json.dumps(result))
+    assert runner.schema_errors(path, suite.result_schema) == []
+    assert rounding_of(case, tmp_path) == ROUNDING
     (outcome,) = check_case(case, tmp_path, "")
     assert outcome.passed, outcome.message
 
