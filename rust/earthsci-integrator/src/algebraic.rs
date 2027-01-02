@@ -8061,11 +8061,15 @@ mod kept_buffers {
         solve(1.0);
         solve(1.0);
         solve(1.0);
-        // An accepted step swaps the iterate with next[0].
+        solve(1.0);
+        // Track all four allocations so swaps with next[0] or the solve
+        // outcome preserve the set of pointers.
         let buffers = || {
             let ev = node.evals.0.lock().unwrap();
             let work = node.newton.0.lock().unwrap();
+            let outcomes = node.outcomes.0.lock().unwrap();
             let mut ptrs = [
+                outcomes[0].z.as_ptr(),
                 ev[0].z.as_ptr(),
                 work[0].z.as_ptr(),
                 work[0].next[0].as_ptr(),
