@@ -296,6 +296,7 @@ impl KeptCalls<'_> {
             du,
             p,
             cells,
+            ..
         } = &mut call.scratch;
         let cells = &cells[..self.lanes.extents.len() * n];
         let ts = &call.lists.ts[..];
