@@ -23,10 +23,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The most calls of a step after the first: with substeps of a given size and
-/// with substeps found by trials, each with one column at a time and with all
-/// of them together.
-const STILL_MADE: [[usize; 2]; 2] = [[20678, 20674], [94124, 94120]];
+/// The most calls of a step after the first, each with one column at a time and
+/// with all of them together: with substeps of a given size, with substeps
+/// found by trials, and where a transport reads values of the columns.
+const STILL_MADE: [[usize; 2]; 3] = [[20678, 20674], [94124, 94120], [504, 446]];
 
 struct Counting;
 
@@ -252,15 +252,91 @@ fn run_config(tolerance: bool) -> Value {
     })
 }
 
+/// The columns beside a transport that reads them: two substeps of `Air.T`,
+/// each of which evaluates `Phys.K` of the transport's own state in every
+/// column, then a step of each column. Two calls take the columns.
+const READ_COLUMNS: usize = 20;
+
+/// The column that the transport reads, and the transport beside it.
+fn read_by_a_host() -> (Value, Value) {
+    let over = |sets: &[&str], expr: Value| {
+        let of = |s: &&str| (s.to_string(), json!({"from": s}));
+        let index = |s: &&str| json!(s);
+        let ranges: serde_json::Map<_, _> = sets.iter().map(of).collect();
+        json!({"op": "faq", "output_idx": sets.iter().map(index).collect::<Vec<_>>(),
+               "args": [], "ranges": ranges, "expr": expr})
+    };
+    let own = |v: &str| json!({"op": "index", "args": [v, "cell"]});
+    let whole = |v: &str| json!({"op": "index", "args": [v, "x", "cell"]});
+    let d = |v: Value| json!({"op": "D", "args": [v], "wrt": "t"});
+    let k = json!({"op": "+", "args": [own("a"), {"op": "*", "args": [0.1, own("T")]}]});
+    let decay = json!({"op": "*", "args": [-1.0, "rate", own("a")]});
+    let column = json!({
+        "esm": "2.6.0", "metadata": {"name": "Column"},
+        "index_sets": {"cell": {"kind": "interval", "size": LEVELS}},
+        "models": {"Phys": {
+            "variables": {
+                "T": {"type": "parameter", "shape": ["cell"], "default": 1.0},
+                "rate": {"type": "parameter", "default": 0.1},
+                "a": {"type": "unknown", "shape": ["cell"], "default": 1.0},
+                "K": {"type": "unknown", "shape": ["cell"]}
+            },
+            "equations": [
+                {"lhs": "K", "rhs": over(&["cell"], k)},
+                {"lhs": over(&["cell"], d(own("a"))), "rhs": over(&["cell"], decay)}
+            ]
+        }}
+    });
+    let grid = ["x", "cell"];
+    let drag = json!({"op": "*", "args": [-0.1, whole("K")]});
+    let host = json!({
+        "esm": "2.6.0", "metadata": {"name": "Host"},
+        "index_sets": {
+            "cell": {"kind": "interval", "size": LEVELS},
+            "x": {"kind": "interval", "size": READ_COLUMNS}
+        },
+        "models": {
+            "Phys": {"ref": "./column.esm", "model": "Phys", "lift_over": ["x"]},
+            "Air": {
+                "variables": {
+                    "T": {"type": "unknown", "shape": grid, "default": 2.0},
+                    "K": {"type": "parameter", "shape": grid, "default": 0.0}
+                },
+                "equations": [{"lhs": over(&grid, d(whole("T"))), "rhs": over(&grid, drag)}]
+            }
+        },
+        "coupling": [
+            {"type": "variable_map", "from": "Air.T", "to": "Phys.T", "transform": "param_to_var"},
+            {"type": "variable_map", "from": "Phys.K", "to": "Air.K", "transform": "param_to_var"}
+        ]
+    });
+    (column, host)
+}
+
+fn read_run_config() -> Value {
+    let leaf = |op: &str, dt: f64| json!({"leaf": op, "alg": "ForwardEuler", "dt": dt, "control": {"dt_scope": "global"}});
+    json!({
+        "esm_integrator": "0.2.0", "model": "host.esm", "lifts": "recorded",
+        "time": {"start": 0, "duration": STEPS},
+        "operators": {
+            "transport": {"select": {"variables": ["Air.T"]}},
+            "decay": {"select": {"variables": ["Phys.a"]}}
+        },
+        "step": {"dt": 1},
+        "schedule": {"sequence": [leaf("transport", 0.5), leaf("decay", 1.0)]}
+    })
+}
+
 /// Count one step between the first input callbacks of steps two and three.
 /// When `named`, also report the functions that made the calls.
 fn calls(
     spec: &mut LiftedSpec<f64>,
+    given: &str,
     chunk: usize,
     named: bool,
 ) -> (usize, BTreeMap<String, usize>) {
     spec.set_chunk(chunk);
-    let inputs = spec.step_inputs(&["Salt.supply".to_string()]).unwrap();
+    let inputs = spec.step_inputs(&[given.to_string()]).unwrap();
     let mut measured = None;
     let mut next_step = 0;
     let run = spec.run_with(
@@ -294,27 +370,54 @@ fn calls(
 #[test]
 fn a_step_makes_no_more_allocator_calls_than_it_may() {
     let mut wrong = String::new();
-    for tolerance in [false, true] {
+    let salt = json!({
+        "esm": "2.6.0", "metadata": {"name": "Host"},
+        "index_sets": {
+            "cell": {"kind": "interval", "size": LEVELS},
+            "part": {"kind": "interval", "size": PARTS},
+            "x": {"kind": "interval", "size": COLUMNS}
+        },
+        "models": {"Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]}}
+    });
+    let (read, reader) = read_by_a_host();
+    let cases = [
+        (
+            "limits",
+            "substeps of a given size",
+            column(),
+            &salt,
+            run_config(false),
+        ),
+        (
+            "tolerance",
+            "substeps found by trials",
+            column(),
+            &salt,
+            run_config(true),
+        ),
+        (
+            "read",
+            "a transport that reads the columns",
+            read,
+            &reader,
+            read_run_config(),
+        ),
+    ];
+    for ((name, case, column, host, run), made) in cases.into_iter().zip(STILL_MADE) {
+        let (given, columns) = match name {
+            "read" => ("Phys.rate", READ_COLUMNS),
+            _ => ("Salt.supply", COLUMNS),
+        };
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("step_allocations")
-            .join(if tolerance { "tolerance" } else { "limits" });
+            .join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        let host = json!({
-            "esm": "2.6.0", "metadata": {"name": "Host"},
-            "index_sets": {
-                "cell": {"kind": "interval", "size": LEVELS},
-                "part": {"kind": "interval", "size": PARTS},
-                "x": {"kind": "interval", "size": COLUMNS}
-            },
-            "models": {"Salt": {"ref": "./column.esm", "model": "Salt", "lift_over": ["x"]}}
-        });
-        let files = [
-            ("column.esm", column()),
+        for (name, v) in [
+            ("column.esm", &column),
             ("host.esm", host),
-            ("run.json", run_config(tolerance)),
-        ];
-        for (name, v) in files {
-            std::fs::write(dir.join(name), serde_json::to_vec(&v).unwrap()).unwrap();
+            ("run.json", &run),
+        ] {
+            std::fs::write(dir.join(name), serde_json::to_vec(v).unwrap()).unwrap();
         }
         let files = plan(&dir.join("run.json"), &Options::default(), &AstDiffBands)
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -322,18 +425,14 @@ fn a_step_makes_no_more_allocator_calls_than_it_may() {
             .unwrap();
         let loaded = load_lifted_plan_files::<f64>(&files, &DataOptions::default()).unwrap();
         let mut spec = LiftedSpec::new(loaded, Some(&[STEPS as f64])).unwrap();
-        for (chunk, may) in [1, COLUMNS]
-            .into_iter()
-            .zip(STILL_MADE[usize::from(tolerance)])
-        {
-            let (made, _) = calls(&mut spec, chunk, false);
+        for (chunk, may) in [1, columns].into_iter().zip(made) {
+            let (made, _) = calls(&mut spec, given, chunk, false);
             let what = format!(
-                "substeps {}, {chunk} columns at a time: {made} calls in a step, and it may make {may}",
-                ["of a given size", "found by trials"][usize::from(tolerance)]
+                "{case}, {chunk} columns at a time: {made} calls in a step, and it may make {may}"
             );
             println!("{what}");
             if made > may {
-                let (_, callers) = calls(&mut spec, chunk, true);
+                let (_, callers) = calls(&mut spec, given, chunk, true);
                 let mut callers: Vec<_> = callers.into_iter().collect();
                 callers.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
                 wrong += &format!("{what}. They are made by, as this build names them:\n");
