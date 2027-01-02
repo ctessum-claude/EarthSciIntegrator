@@ -107,6 +107,7 @@ class FedObserveds:
     data: FedData
     frozen: FedResidual
     sizes = MappingProxyType({"slope": 1, "most": 2})
+    frozen_names = MappingProxyType({})
 
     def given(self, values):
         return self
