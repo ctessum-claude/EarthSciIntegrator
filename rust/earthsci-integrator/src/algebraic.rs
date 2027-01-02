@@ -643,7 +643,7 @@ impl std::fmt::Debug for Frozen {
 #[derive(Debug, Clone)]
 pub struct BlockCells {
     pub sets: Arc<[String]>,
-    pub cells: Vec<Vec<i32>>,
+    pub cells: Vec<Arc<[i32]>>,
     /// Whether the operator's residual and Jacobian documents have an
     /// evaluation at cells over `sets` (set by the schedule for a node that
     /// converges per block); without it every evaluation is over the node's
@@ -2868,8 +2868,7 @@ impl<T: Scalar> SolveResidual<'_, T> {
             let mut out = Lent::of(Some(&entries.lanes));
             for b in 0..n {
                 let _cell = cells.map(|c| {
-                    let cell = Arc::from(c.cells[b].as_slice());
-                    crate::planned::CellScope::enter(Arc::clone(&c.sets), cell)
+                    crate::planned::CellScope::enter(Arc::clone(&c.sets), Arc::clone(&c.cells[b]))
                 });
                 let selection = &entries.whole[0];
                 let to = &mut out.requests;
