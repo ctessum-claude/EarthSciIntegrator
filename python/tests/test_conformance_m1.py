@@ -225,6 +225,10 @@ def test_replay_check_can_fail(tmp_path):
     result, tape = (tmp_path / f"{case.id}{end}" for end in (".json", ".tape.jsonl"))
     states, records = result.read_text(), tape.read_text()
     raw = json.loads(states)
+    raw["t"][-1] = np.nextafter(raw["t"][-1], np.inf)
+    result.write_text(json.dumps(raw))
+    assert outcome() == (False, "the files are not those of this run")
+    raw = json.loads(states)
     raw["u"][-1][0] = np.nextafter(raw["u"][-1][0], np.inf)  # one bit is enough
     result.write_text(json.dumps(raw))
     assert outcome() == (False, "the files are not those of this run")

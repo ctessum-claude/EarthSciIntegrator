@@ -111,12 +111,12 @@ def replay_agreement(
 class _Unit(NamedTuple):
     """What one unit did in a run."""
 
-    steps: list[tuple[str, float, float]]
-    """The invocation, start and size of each accepted step."""
+    steps: list[tuple[float, float]]
+    """The start and size of each accepted step."""
     accepted: int
     rejected: int
     codes: list[str]
-    """The return codes of its invocations, each once, in the order they came."""
+    """The return codes of its invocations, in the order they came."""
 
 
 def _units(run: ForwardRun) -> dict[str, _Unit]:
@@ -129,10 +129,10 @@ def _units(run: ForwardRun) -> dict[str, _Unit]:
             records[record.path.partition("/")[2].partition("#")[0]].append(record)
     return {
         unit: _Unit(
-            [(record.path, *step) for record in own for step in record.steps],
+            [step for record in own for step in record.steps],
             sum(record.accepted for record in own),
             sum(record.rejected for record in own),
-            list(dict.fromkeys(record.retcode for record in own)),
+            [record.retcode for record in own],
         )
         for unit, own in records.items()
     }
@@ -146,7 +146,7 @@ def invariance_agreement(
 ) -> Agreement:
     """Compare the output states of one run made by two programs, and the counts of each unit.
 
-    A unit whose accepted steps differ, in number, time or size, attempted other steps. The
+    An adaptive unit whose accepted steps differ, in number, time or size, attempted other steps. The
     states are then held to `rtol_steps_differ`, and its counts may differ, which the result
     reports. Counts that differ without another sequence of steps are a problem.
     """
@@ -163,10 +163,10 @@ def invariance_agreement(
             f"{unit} accepted {a.accepted} and {b.accepted} steps and rejected {a.rejected} and "
             f"{b.rejected}"
         )
-        if a.steps != b.steps:
+        if unit in first.adaptive_units and unit in second.adaptive_units and a.steps != b.steps:
             counts.append(words)
         elif (a.accepted, a.rejected) != (b.accepted, b.rejected):
-            problems.append(f"{words}, in the same sequence of steps")
+            problems.append(f"{words}, without a change in adaptive steps")
     if counts:
         rtol = rtol_steps_differ
     within, largest = scaled_difference(first.states, second.states, rtol)

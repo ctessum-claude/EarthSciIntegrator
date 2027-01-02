@@ -5,7 +5,10 @@ rounds in its own way. The same program run again gives the same bits, and tests
 compare bits.
 """
 
+from dataclasses import astuple
+
 import numpy as np
+import pytest
 
 from earthsci_integrator.conformance.agreement import (
     RTOL,
@@ -43,4 +46,19 @@ def assert_same_choices(found, expected):
     assert agreement.passed, agreement.problems
     assert (found.accepted, found.rejected) == (expected.accepted, expected.rejected)
     records, others = found.tape.records, expected.tape.records
-    assert [(type(r), r.path) for r in records] == [(type(r), r.path) for r in others]
+    assert len(records) == len(others)
+    for record, other in zip(records, others, strict=True):
+        assert type(record) is type(other)
+        _assert_choices(astuple(record), astuple(other))
+
+
+def _assert_choices(found, expected):
+    """Only floating-point fields can round differently, including adaptive step sizes."""
+    if isinstance(expected, tuple):
+        assert len(found) == len(expected)
+        for a, b in zip(found, expected, strict=True):
+            _assert_choices(a, b)
+    elif isinstance(expected, float):
+        assert found == pytest.approx(expected, rel=1e-6, abs=1e-12)
+    else:
+        assert found == expected
